@@ -1,0 +1,21 @@
+name: ChaosFakePlayers
+version: '${version}'
+main: gg.chaossmp.fakeplayers.ChaosFakePlayersPlugin
+api-version: '1.21'
+authors: [ChaosSMP]
+description: Масштабная симуляция живых игроков с выживанием, шахтами, торговлей, союзами, Адом, Эндом и чатом.
+
+commands:
+  fakeplayers:
+    description: Управление живыми фейк-игроками ChaosFakePlayers
+    aliases: [cfp, fp]
+    permission: chaosfakeplayers.admin
+    usage: /fakeplayers <spawn|remove|clear|list|profile|goal|alliance|trade|reload>
+
+permissions:
+  chaosfakeplayers.admin:
+    description: Полный доступ к управлению фейк-игроками
+    default: op
+  chaosfakeplayers.trade:
+    description: Разрешает игрокам торговаться с фейк-игроками
+    default: true
