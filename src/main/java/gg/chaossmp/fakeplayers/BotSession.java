@@ -2,145 +2,184 @@ package gg.chaossmp.fakeplayers;
 
 import org.bukkit.Location;
 
-import java.util.LinkedHashSet;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 
 public final class BotSession {
-    private final UUID tabProfileId;
+
+    private final UUID profileId;
     private final UUID entityId;
-    private final String nickname;
+    private final String name;
     private final BotArchetype archetype;
-    private final long sessionEndEpochMs;
-    private final double personalityBias;
-    private final Set<String> allies = new LinkedHashSet<>();
 
-    private BotGoal currentGoal = BotGoal.CHOP_WOOD;
-    private Location waypointLoc;
-    private Location targetBlockLoc;
-    private Location raidTargetLoc;
-    private UUID combatTargetId;
+    private final long createdAt;
 
-    private String lastQuestion = "Есть ли у меня хоть какие-то ресурсы сейчас?";
-    private String lastDecision = "Осматриваюсь и выбираю первую цель";
+    private final Set<UUID> allies = new HashSet<>();
+    private final Map<String, Integer> resources = new HashMap<>();
 
-    private int logs;
-    private int ironIngots;
-    private int diamonds;
-    private int enderPearls;
-    private int food;
-    private int saplings;
-    private int structuresBuilt;
-    private int raidsCompleted;
-    private int kills;
+    private BotGoal goal = BotGoal.IDLE;
+    private Location waypoint;
 
-    private boolean visitedNether;
-    private boolean visitedEnd;
-    private boolean sprinting;
+    private String lastThought = "Я только появился на сервере.";
 
-    private long nextDecisionEpochMs;
-    private long lastBlockActionEpochMs;
-    private long lastAttackEpochMs;
-    private long lastRaidEpochMs;
-    private long pauseUntilEpochMs;
+    private long lastAction;
+    private long lastChat;
+    private long lastDecision;
+
+    private boolean active = true;
 
     public BotSession(
-            UUID tabProfileId,
+            UUID profileId,
             UUID entityId,
-            String nickname,
-            BotArchetype archetype,
-            long sessionEndEpochMs,
-            double personalityBias
+            String name,
+            BotArchetype archetype
     ) {
-        this.tabProfileId = tabProfileId;
+        this.profileId = profileId;
         this.entityId = entityId;
-        this.nickname = nickname;
+        this.name = name;
         this.archetype = archetype;
-        this.sessionEndEpochMs = sessionEndEpochMs;
-        this.personalityBias = personalityBias;
+        this.createdAt = System.currentTimeMillis();
+
+        resources.put("wood", 0);
+        resources.put("stone", 0);
+        resources.put("iron", 0);
+        resources.put("gold", 0);
+        resources.put("diamond", 0);
+        resources.put("food", 0);
     }
 
-    public UUID getTabProfileId() { return tabProfileId; }
-    public UUID getEntityId() { return entityId; }
-    public String getNickname() { return nickname; }
-    public BotArchetype getArchetype() { return archetype; }
-    public long getSessionEndEpochMs() { return sessionEndEpochMs; }
-    public double getPersonalityBias() { return personalityBias; }
-    public Set<String> getAllies() { return allies; }
+    public UUID getProfileId() {
+        return profileId;
+    }
 
-    public BotGoal getCurrentGoal() { return currentGoal; }
-    public void setCurrentGoal(BotGoal currentGoal) { this.currentGoal = currentGoal; }
+    public UUID getEntityId() {
+        return entityId;
+    }
 
-    public Location getWaypointLoc() { return waypointLoc; }
-    public void setWaypointLoc(Location waypointLoc) { this.waypointLoc = waypointLoc; }
+    public String getName() {
+        return name;
+    }
 
-    public Location getTargetBlockLoc() { return targetBlockLoc; }
-    public void setTargetBlockLoc(Location targetBlockLoc) { this.targetBlockLoc = targetBlockLoc; }
+    public BotArchetype getArchetype() {
+        return archetype;
+    }
 
-    public Location getRaidTargetLoc() { return raidTargetLoc; }
-    public void setRaidTargetLoc(Location raidTargetLoc) { this.raidTargetLoc = raidTargetLoc; }
+    public long getCreatedAt() {
+        return createdAt;
+    }
 
-    public UUID getCombatTargetId() { return combatTargetId; }
-    public void setCombatTargetId(UUID combatTargetId) { this.combatTargetId = combatTargetId; }
+    public long getLastAction() {
+        return lastAction;
+    }
 
-    public String getLastQuestion() { return lastQuestion; }
-    public void setLastQuestion(String lastQuestion) { this.lastQuestion = lastQuestion; }
+    public void setLastAction(long lastAction) {
+        this.lastAction = lastAction;
+    }
 
-    public String getLastDecision() { return lastDecision; }
-    public void setLastDecision(String lastDecision) { this.lastDecision = lastDecision; }
+    public long getLastChat() {
+        return lastChat;
+    }
 
-    public int getLogs() { return logs; }
-    public void addLogs(int amount) { this.logs = Math.max(0, this.logs + amount); }
-    public void consumeLogs(int amount) { this.logs = Math.max(0, this.logs - amount); }
+    public void setLastChat(long lastChat) {
+        this.lastChat = lastChat;
+    }
 
-    public int getIronIngots() { return ironIngots; }
-    public void addIronIngots(int amount) { this.ironIngots = Math.max(0, this.ironIngots + amount); }
-    public void consumeIronIngots(int amount) { this.ironIngots = Math.max(0, this.ironIngots - amount); }
+    public long getLastDecision() {
+        return lastDecision;
+    }
 
-    public int getDiamonds() { return diamonds; }
-    public void addDiamonds(int amount) { this.diamonds = Math.max(0, this.diamonds + amount); }
-    public void consumeDiamonds(int amount) { this.diamonds = Math.max(0, this.diamonds - amount); }
+    public void setLastDecision(long lastDecision) {
+        this.lastDecision = lastDecision;
+    }
 
-    public int getEnderPearls() { return enderPearls; }
-    public void addEnderPearls(int amount) { this.enderPearls = Math.max(0, this.enderPearls + amount); }
+    public BotGoal getGoal() {
+        return goal;
+    }
 
-    public int getFood() { return food; }
-    public void addFood(int amount) { this.food = Math.max(0, this.food + amount); }
-    public void consumeFood(int amount) { this.food = Math.max(0, this.food - amount); }
+    public void setGoal(BotGoal goal) {
+        this.goal = goal == null ? BotGoal.IDLE : goal;
+    }
 
-    public int getSaplings() { return saplings; }
-    public void addSaplings(int amount) { this.saplings = Math.max(0, this.saplings + amount); }
+    public Location getWaypoint() {
+        return waypoint == null ? null : waypoint.clone();
+    }
 
-    public int getStructuresBuilt() { return structuresBuilt; }
-    public void incrementStructuresBuilt() { this.structuresBuilt++; }
+    public void setWaypoint(Location waypoint) {
+        this.waypoint = waypoint == null ? null : waypoint.clone();
+    }
 
-    public int getRaidsCompleted() { return raidsCompleted; }
-    public void incrementRaidsCompleted() { this.raidsCompleted++; }
+    public String getLastThought() {
+        return lastThought;
+    }
 
-    public int getKills() { return kills; }
-    public void incrementKills() { this.kills++; }
+    public void setLastThought(String lastThought) {
+        this.lastThought = lastThought == null ? "" : lastThought;
+    }
 
-    public boolean isVisitedNether() { return visitedNether; }
-    public void setVisitedNether(boolean visitedNether) { this.visitedNether = visitedNether; }
+    public Set<UUID> getAllies() {
+        return new HashSet<>(allies);
+    }
 
-    public boolean isVisitedEnd() { return visitedEnd; }
-    public void setVisitedEnd(boolean visitedEnd) { this.visitedEnd = visitedEnd; }
+    public void addAlly(UUID uuid) {
+        if (uuid != null) {
+            allies.add(uuid);
+        }
+    }
 
-    public boolean isSprinting() { return sprinting; }
-    public void setSprinting(boolean sprinting) { this.sprinting = sprinting; }
+    public void removeAlly(UUID uuid) {
+        allies.remove(uuid);
+    }
 
-    public long getNextDecisionEpochMs() { return nextDecisionEpochMs; }
-    public void setNextDecisionEpochMs(long nextDecisionEpochMs) { this.nextDecisionEpochMs = nextDecisionEpochMs; }
+    public boolean isAlly(UUID uuid) {
+        return allies.contains(uuid);
+    }
 
-    public long getLastBlockActionEpochMs() { return lastBlockActionEpochMs; }
-    public void setLastBlockActionEpochMs(long lastBlockActionEpochMs) { this.lastBlockActionEpochMs = lastBlockActionEpochMs; }
+    public int getResource(String resource) {
+        return resources.getOrDefault(resource.toLowerCase(), 0);
+    }
 
-    public long getLastAttackEpochMs() { return lastAttackEpochMs; }
-    public void setLastAttackEpochMs(long lastAttackEpochMs) { this.lastAttackEpochMs = lastAttackEpochMs; }
+    public void addResource(String resource, int amount) {
+        if (resource == null || amount <= 0) {
+            return;
+        }
 
-    public long getLastRaidEpochMs() { return lastRaidEpochMs; }
-    public void setLastRaidEpochMs(long lastRaidEpochMs) { this.lastRaidEpochMs = lastRaidEpochMs; }
+        String key = resource.toLowerCase();
 
-    public long getPauseUntilEpochMs() { return pauseUntilEpochMs; }
-    public void setPauseUntilEpochMs(long pauseUntilEpochMs) { this.pauseUntilEpochMs = pauseUntilEpochMs; }
+        resources.put(key, getResource(key) + amount);
+    }
+
+    public boolean removeResource(String resource, int amount) {
+        if (resource == null || amount <= 0) {
+            return false;
+        }
+
+        String key = resource.toLowerCase();
+        int current = getResource(key);
+
+        if (current < amount) {
+            return false;
+        }
+
+        resources.put(key, current - amount);
+        return true;
+    }
+
+    public Map<String, Integer> getResources() {
+        return new HashMap<>(resources);
+    }
+
+    public boolean isActive() {
+        return active;
+    }
+
+    public void setActive(boolean active) {
+        this.active = active;
+    }
+
+    public long getLifetimeMillis() {
+        return System.currentTimeMillis() - createdAt;
+    }
 }
