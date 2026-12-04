@@ -1,7 +1,6 @@
 pluginManagement {
     repositories {
         gradlePluginPortal()
-
         maven {
             url = uri("https://repo.papermc.io/repository/maven-public/")
         }
@@ -9,11 +8,8 @@ pluginManagement {
 }
 
 dependencyResolutionManagement {
-    repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
-
     repositories {
         mavenCentral()
-
         maven {
             url = uri("https://maven.leafmc.one/snapshots/")
         }
