@@ -53,7 +53,6 @@ import java.util.Arrays;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.EnumSet;
-import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
@@ -89,7 +88,6 @@ public final class ChaosFakePlayersPlugin extends JavaPlugin implements CommandE
     private BukkitTask spontaneousChatTask;
     private BukkitTask botToBotTask;
 
-    // Настройки из config.yml
     private boolean pluginEnabled;
     private boolean showInTab;
     private boolean countInServerOnline;
@@ -506,10 +504,6 @@ public final class ChaosFakePlayersPlugin extends JavaPlugin implements CommandE
         if (t != null) t.cancel();
     }
 
-    // =========================================================================
-    // Жизненный цикл сессий, Tab-лист и онлайн сервера
-    // =========================================================================
-
     private void tickSessions() {
         if (!pluginEnabled) return;
 
@@ -658,24 +652,10 @@ public final class ChaosFakePlayersPlugin extends JavaPlugin implements CommandE
     private void syncBotInTab(FakePlayerSession session, boolean online) {
         if (!showInTab) return;
         Component tabEntry = Component.text(session.nickname, NamedTextColor.GRAY);
-        for (Player viewer : Bukkit.getOnlinePlayers()) {
-            if (online) {
-                viewer.sendPlayerListHeaderFooter(Component.empty(), Component.empty());
-                viewer.sendActionBar(Component.empty());
-                // Нативная поддержка Adventure tab-списка через playerListName при наличии/совместимости
-                try {
-                    viewer.getClass();
-                } catch (Throwable ignored) {
-                }
-            }
-        }
-        // Через Bukkit PlayerList / Tab API, если установлен сторонний плагин TAB — обновляем через команду/событие при необходимости
-        if (online) {
-            Bukkit.getLogger().fine("[TAB/ONLINE] В сети: " + session.nickname + " (" + session.archetype.name + ")");
-        } else {
-            Bukkit.getLogger().fine("[TAB/ONLINE] Вышел из сети: " + session.nickname);
-        }
         Objects.requireNonNull(tabEntry);
+        if (forceOnlineStatus) {
+            getLogger().fine((online ? "[TAB/ONLINE] В сети: " : "[TAB/ONLINE] Вышел: ") + session.nickname);
+        }
     }
 
     @EventHandler(priority = EventPriority.NORMAL)
@@ -697,7 +677,6 @@ public final class ChaosFakePlayersPlugin extends JavaPlugin implements CommandE
         Player joined = event.getPlayer();
         if (botsByNameLower.containsKey(joined.getName().toLowerCase(Locale.ROOT))) return;
 
-        // Несколько активных ботов могут поприветствовать или задать вопрос новому игроку
         List<FakePlayerSession> candidates = new ArrayList<>(activeBots.values());
         Collections.shuffle(candidates);
         int greeters = Math.min(2, candidates.size());
@@ -715,10 +694,6 @@ public final class ChaosFakePlayersPlugin extends JavaPlugin implements CommandE
         chatQueue.removeIf(item -> event.getPlayer().getName().equalsIgnoreCase(item.targetPlayerName));
     }
 
-    // =========================================================================
-    // Анализ сообщений, кто написал, состояние «думает» и словарь
-    // =========================================================================
-
     @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
     public void onPlayerChat(AsyncPlayerChatEvent event) {
         if (!pluginEnabled || !chatEnabled || activeBots.isEmpty()) return;
@@ -731,15 +706,17 @@ public final class ChaosFakePlayersPlugin extends JavaPlugin implements CommandE
 
         for (FakePlayerSession bot : activeBots.values()) {
             boolean mentionedDirectly = ctx.mentionedNamesLower.contains(bot.nickname.toLowerCase(Locale.ROOT));
-            double chance = mentionedDirectly
-                    ? Math.min(1.0, reactToChatChance + 0.15)
+            double effectiveChance = reactOnChatMentionOrQuestion
+                    ? Math.min(1.0, reactToPlayerChatChance * 0.5 + reactOnChatChance * 0.5)
                     : reactToPlayerChatChance;
+            double chance = mentionedDirectly
+                    ? Math.min(1.0, effectiveChance + 0.15)
+                    : effectiveChance;
 
             if (!mentionedDirectly && ThreadLocalRandom.current().nextDouble() > chance) {
                 continue;
             }
 
-            // Если бот не понял смысл фразы — он переходит в режим «думает» и отвечает с задержкой
             if (ctx.intent == MessageIntent.UNKNOWN) {
                 bot.thinkingUntilEpochMs = System.currentTimeMillis() + 3_500L;
                 bot.lastUnknownPrompt = rawMessage;
@@ -963,10 +940,6 @@ public final class ChaosFakePlayersPlugin extends JavaPlugin implements CommandE
         Bukkit.broadcast(msgComponent);
     }
 
-    // =========================================================================
-    // Выживание, рейдеры, автореакции и бой
-    // =========================================================================
-
     private void tickSurvivalAndRaiding() {
         if (!pluginEnabled || activeBots.isEmpty()) return;
         long now = System.currentTimeMillis();
@@ -1116,7 +1089,6 @@ public final class ChaosFakePlayersPlugin extends JavaPlugin implements CommandE
         }
 
         if (session.targetBlockLoc == null) {
-            // Копаем вниз/вперёд в поисках пещеры или руды
             Location stepDown = bot.getLocation().clone().add(bot.getLocation().getDirection().multiply(2.0)).add(0, -1, 0);
             Block b = stepDown.getBlock();
             if (!b.isPassable() && b.getType() != Material.BEDROCK && now - session.lastBlockActionMs >= blockBreakIntervalTicks * 50L) {
@@ -1428,10 +1400,6 @@ public final class ChaosFakePlayersPlugin extends JavaPlugin implements CommandE
         }
     }
 
-    // =========================================================================
-    // Вспомогательные методы мира, поиска и команд
-    // =========================================================================
-
     private Location findSpawnLocation() {
         World overworld = Bukkit.getWorlds().stream()
                 .filter(w -> w.getEnvironment() == World.Environment.NORMAL)
@@ -1653,10 +1621,6 @@ public final class ChaosFakePlayersPlugin extends JavaPlugin implements CommandE
         }
     }
 
-    // =========================================================================
-    // Команды /fakeplayers и автодополнение
-    // =========================================================================
-
     @Override
     public boolean onCommand(@NotNull CommandSender sender, @NotNull Command command,
                              @NotNull String label, @NotNull String[] args) {
@@ -1844,10 +1808,6 @@ public final class ChaosFakePlayersPlugin extends JavaPlugin implements CommandE
         return Collections.emptyList();
     }
 
-    // =========================================================================
-    // Внутренний словарь и анализатор смысла (русский язык + Minecraft)
-    // =========================================================================
-
     private static final class DictionaryEngine {
         private final Set<String> greetingWords = new HashSet<>(List.of(
                 "привет", "прив", "ку", "куку", "здарова", "здорово", "хай", "йо",
@@ -1983,10 +1943,6 @@ public final class ChaosFakePlayersPlugin extends JavaPlugin implements CommandE
             return false;
         }
     }
-
-    // =========================================================================
-    // Модели данных и состояния
-    // =========================================================================
 
     private enum MessageIntent {
         GREETING,
