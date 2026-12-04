@@ -1,145 +1,55 @@
 package gg.chaossmp.fakeplayers;
 
 import com.mojang.authlib.GameProfile;
-import net.minecraft.network.protocol.game.ClientboundPlayerInfoUpdatePacket;
 import net.minecraft.network.protocol.game.ClientboundPlayerInfoRemovePacket;
+import net.minecraft.network.protocol.game.ClientboundPlayerInfoUpdatePacket;
 import net.minecraft.server.level.ServerPlayer;
 import org.bukkit.Bukkit;
 import org.bukkit.craftbukkit.entity.CraftPlayer;
 import org.bukkit.entity.Player;
-import org.bukkit.plugin.java.JavaPlugin;
 
-import java.util.EnumSet;
-import java.util.Set;
+import java.util.List;
 import java.util.UUID;
-import java.util.concurrent.ConcurrentHashMap;
 
-public class TabPresenceService {
+public final class TabPresenceService {
 
-    private final JavaPlugin plugin;
+    private final ChaosFakePlayersPlugin plugin;
+    private final PluginConfig config;
 
-    private final Set<UUID> registeredBots =
-            ConcurrentHashMap.newKeySet();
-
-    public TabPresenceService(JavaPlugin plugin) {
+    public TabPresenceService(ChaosFakePlayersPlugin plugin, PluginConfig config) {
         this.plugin = plugin;
+        this.config = config;
     }
 
-    /**
-     * Додає профіль NPC у TAB для всіх онлайн-гравців.
-     */
-    public void addToTab(GameProfile profile, ServerPlayer npc) {
-        if (profile == null || npc == null) {
-            return;
-        }
-
-        UUID uuid = profile.getId();
-
-        if (uuid == null) {
-            return;
-        }
-
-        if (!registeredBots.add(uuid)) {
-            return;
-        }
-
-        Bukkit.getScheduler().runTask(plugin, () -> {
-            if (!plugin.isEnabled()) {
-                return;
-            }
-
-            ClientboundPlayerInfoUpdatePacket packet =
-                    ClientboundPlayerInfoUpdatePacket.createPlayerInitializing(
-                            npc
-                    );
-
-            for (Player player : Bukkit.getOnlinePlayers()) {
-                sendPacket(player, packet);
-            }
-        });
+    public void resetCache() {
+        // Не потрібно для прямого NMS-виклику
     }
 
-    /**
-     * Видаляє NPC з TAB.
-     */
-    public void removeFromTab(UUID uuid) {
-        if (uuid == null || !registeredBots.remove(uuid)) {
-            return;
-        }
-
-        Bukkit.getScheduler().runTask(plugin, () -> {
-            ClientboundPlayerInfoRemovePacket packet =
-                    new ClientboundPlayerInfoRemovePacket(
-                            java.util.List.of(uuid)
-                    );
-
-            for (Player player : Bukkit.getOnlinePlayers()) {
-                sendPacket(player, packet);
-            }
-        });
-    }
-
-    /**
-     * Повторно додає всіх ботів у TAB новому гравцю.
-     */
-    public void sendBotsToPlayer(Player player) {
-        if (player == null || !player.isOnline()) {
-            return;
-        }
-
-        // Для цього потрібне збереження ServerPlayer кожного NPC.
-        // Самих UUID недостатньо для створення Player Info Update.
-    }
-
-    /**
-     * Перевіряє реєстрацію бота.
-     */
-    public boolean isRegistered(UUID uuid) {
-        return uuid != null && registeredBots.contains(uuid);
-    }
-
-    /**
-     * Повертає кількість ботів у TAB.
-     */
-    public int getRegisteredCount() {
-        return registeredBots.size();
-    }
-
-    /**
-     * Відправляє NMS-пакет клієнту.
-     */
-    private void sendPacket(Player player, Object packet) {
-        if (player == null || !player.isOnline()) {
-            return;
-        }
-
-        try {
-            ServerPlayer serverPlayer =
-                    ((CraftPlayer) player).getHandle();
-
-            serverPlayer.connection.send(
-                    (net.minecraft.network.protocol.Packet<?>) packet
-            );
-
-        } catch (Exception exception) {
-            plugin.getLogger().warning(
-                    "Не удалось отправить TAB-пакет игроку "
-                            + player.getName() + ": "
-                            + exception.getMessage()
-            );
+    public void syncSessionToAll(BotSession session, boolean add) {
+        if (!config.isShowInTab()) return;
+        for (Player viewer : Bukkit.getOnlinePlayers()) {
+            sendToViewer(viewer, session, add);
         }
     }
 
-    /**
-     * Очищує список ботів.
-     */
-    public void clear() {
-        for (UUID uuid : Set.copyOf(registeredBots)) {
-            removeFromTab(uuid);
-        }
-    }
+    public void sendToViewer(Player viewer, BotSession session, boolean add) {
+        if (!config.isShowInTab() || viewer == null || !viewer.isOnline()) return;
 
-    public void shutdown() {
-        clear();
+        Object handle = plugin.getNpcHandle(session.getEntityId());
+        if (!(handle instanceof ServerPlayer npc)) return;
+
+        GameProfile profile = npc.getGameProfile();
+        UUID uuid = profile.id();
+
+        ServerPlayer viewerHandle = ((CraftPlayer) viewer).getHandle();
+        if (add) {
+            ClientboundPlayerInfoUpdatePacket addPacket =
+                    ClientboundPlayerInfoUpdatePacket.createPlayerInitializing(List.of(npc));
+            viewerHandle.connection.send(addPacket);
+        } else {
+            ClientboundPlayerInfoRemovePacket removePacket =
+                    new ClientboundPlayerInfoRemovePacket(List.of(uuid));
+            viewerHandle.connection.send(removePacket);
+        }
     }
 }
