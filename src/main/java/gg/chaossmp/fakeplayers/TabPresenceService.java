@@ -5,7 +5,9 @@ import net.minecraft.network.protocol.game.ClientboundPlayerInfoRemovePacket;
 import net.minecraft.network.protocol.game.ClientboundPlayerInfoUpdatePacket;
 import net.minecraft.server.level.ServerPlayer;
 import org.bukkit.Bukkit;
+import org.bukkit.craftbukkit.entity.CraftEntity;
 import org.bukkit.craftbukkit.entity.CraftPlayer;
+import org.bukkit.entity.Entity;
 import org.bukkit.entity.Player;
 
 import java.util.List;
@@ -35,18 +37,22 @@ public final class TabPresenceService {
     public void sendToViewer(Player viewer, BotSession session, boolean add) {
         if (!config.isShowInTab() || viewer == null || !viewer.isOnline()) return;
 
-        Object handle = plugin.getNpcHandle(session.getEntityId());
-        if (!(handle instanceof ServerPlayer npc)) return;
-
-        GameProfile profile = npc.getGameProfile();
-        UUID uuid = profile.id();
-
         ServerPlayer viewerHandle = ((CraftPlayer) viewer).getHandle();
+        Entity rawEntity = Bukkit.getEntity(session.getEntityId());
+
         if (add) {
+            if (!(rawEntity instanceof CraftEntity craftEntity)) return;
+            if (!(craftEntity.getHandle() instanceof ServerPlayer npc)) return;
+
             ClientboundPlayerInfoUpdatePacket addPacket =
                     ClientboundPlayerInfoUpdatePacket.createPlayerInitializing(List.of(npc));
             viewerHandle.connection.send(addPacket);
         } else {
+            UUID uuid = session.getTabProfileId();
+            if (rawEntity instanceof CraftEntity craftEntity && craftEntity.getHandle() instanceof ServerPlayer npc) {
+                GameProfile profile = npc.getGameProfile();
+                uuid = profile.id();
+            }
             ClientboundPlayerInfoRemovePacket removePacket =
                     new ClientboundPlayerInfoRemovePacket(List.of(uuid));
             viewerHandle.connection.send(removePacket);
