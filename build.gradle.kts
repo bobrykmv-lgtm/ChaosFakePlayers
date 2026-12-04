@@ -10,6 +10,13 @@ base {
     archivesName.set("ChaosFakePlayers")
 }
 
+repositories {
+    mavenCentral()
+    maven {
+        url = uri("https://maven.leafmc.one/snapshots/")
+    }
+}
+
 java {
     toolchain {
         languageVersion.set(JavaLanguageVersion.of(21))
