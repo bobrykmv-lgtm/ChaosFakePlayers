@@ -1,13 +1,44 @@
 package gg.chaossmp.fakeplayers;
 
 public enum BotGoal {
-    CHOP_WOOD,
-    MINE_ORES,
-    BUILD_SHELTER,
-    RAID_BASES,
-    GO_NETHER,
-    GO_END,
-    TRADE_PLAYERS,
-    FORM_ALLIANCE,
-    PVP_HUNT
+
+    IDLE,
+
+    GATHERING_WOOD,
+
+    MINING_ORES,
+
+    EXPLORING,
+
+    BUILDING_SHELTER,
+
+    RAIDING_BASE,
+
+    TRAVELING_NETHER,
+
+    TRAVELING_END,
+
+    TRADING,
+
+    MAKING_ALLIANCE,
+
+    HUNTING_PLAYER,
+
+    DEFENDING,
+
+    ESCAPING,
+
+    COLLECTING_ITEMS,
+
+    RETURNING_HOME,
+
+    FOLLOWING_PLAYER,
+
+    SOCIALIZING,
+
+    CRAFTING,
+
+    EQUIPPING,
+
+    RESTING
 }
