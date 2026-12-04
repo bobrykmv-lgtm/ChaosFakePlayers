@@ -25,7 +25,6 @@ import org.bukkit.configuration.file.YamlConfiguration;
 import org.bukkit.entity.Entity;
 import org.bukkit.entity.LivingEntity;
 import org.bukkit.entity.Player;
-import org.bukkit.entity.Zombie;
 import org.bukkit.event.EventHandler;
 import org.bukkit.event.EventPriority;
 import org.bukkit.event.Listener;
@@ -53,9 +52,9 @@ import java.lang.reflect.Method;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
-import java.util.Collection;
 import java.util.Collections;
 import java.util.Comparator;
+import java.util.EnumMap;
 import java.util.EnumSet;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -64,19 +63,19 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
-import java.util.Objects;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ThreadLocalRandom;
+import java.util.function.Predicate;
 import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 
 public final class ChaosFakePlayersPlugin extends JavaPlugin implements CommandExecutor, TabCompleter, Listener {
 
     private static final double BOT_MAX_HP = 20.0;
-    private static final long RESPAWN_AFTER_DEATH_MS = 3 * 60 * 1000L; // 3 хвилини
-    private static final Pattern WORD_SPLIT_PATTERN = Pattern.compile("[^\\p{L}\\p{N}_-]+");
+    private static final long RESPAWN_AFTER_DEATH_MS = 3 * 60 * 1000L;
+    private static final Pattern SPLIT_PATTERN = Pattern.compile("[^\\p{L}\\p{N}_-]+");
 
     private static final List<String> SKIN_POOL = List.of(
             "Dream", "Technoblade", "TommyInnit", "Ph1LzA", "GeorgeNotFound",
@@ -86,23 +85,15 @@ public final class ChaosFakePlayersPlugin extends JavaPlugin implements CommandE
             "ClownPierce", "Wemmbu", "Zamptox", "Rekrap2", "ParrotX2"
     );
 
-    private static final List<ClanDefinition> CLAN_POOL = List.of(
-            new ClanDefinition("Мафия", "mafia", NamedTextColor.DARK_RED, true),
-            new ClanDefinition("Синдикат", "syndicate", NamedTextColor.GOLD, true),
-            new ClanDefinition("Стражи Леса", "forest", NamedTextColor.DARK_GREEN, false),
-            new ClanDefinition("Недрачи", "miners", NamedTextColor.AQUA, false),
-            new ClanDefinition("Вольные", "nomads", NamedTextColor.YELLOW, false)
-    );
-
     private final MiniMessage miniMessage = MiniMessage.miniMessage();
     private final Map<UUID, FakePlayerSession> activeBots = new ConcurrentHashMap<>();
     private final Map<String, FakePlayerSession> botsByNameLower = new ConcurrentHashMap<>();
     private final List<PendingChatReply> chatQueue = Collections.synchronizedList(new ArrayList<>());
     private final Map<String, SavedBotProfile> savedProfiles = new LinkedHashMap<>();
 
-    private DictionaryEngine dictionary;
-    private WordSearchEngine wordSearchEngine;
-    private ConversationComposer conversationComposer;
+    private FastDictionary dictionary;
+    private HumanBrain brain;
+    private TabSyncManager tabManager;
 
     private File profilesFile;
     private FileConfiguration profilesConfig;
@@ -111,12 +102,10 @@ public final class ChaosFakePlayersPlugin extends JavaPlugin implements CommandE
     private BukkitTask aiTask;
     private BukkitTask chatQueueTask;
     private BukkitTask spontaneousChatTask;
-    private BukkitTask botToBotTask;
 
     private boolean pluginEnabled;
     private boolean showInTab;
     private boolean countInServerOnline;
-    private boolean forceOnlineStatus;
     private int minOnlineBots;
     private int maxOnlineBots;
     private int sessionCheckIntervalTicks;
@@ -134,10 +123,7 @@ public final class ChaosFakePlayersPlugin extends JavaPlugin implements CommandE
     private int resourceSearchRadius;
     private int blockBreakIntervalTicks;
     private boolean woodcuttingEnabled;
-    private int targetLogsPerSession;
-    private boolean replantSaplings;
     private boolean miningEnabled;
-    private int targetOresPerSession;
     private Set<Material> priorityOres = EnumSet.noneOf(Material.class);
     private boolean buildingEnabled;
     private int maxStructuresPerBot;
@@ -180,12 +166,6 @@ public final class ChaosFakePlayersPlugin extends JavaPlugin implements CommandE
     private boolean tradingEnabled;
     private double maxTradeDistance;
     private List<TradeOffer> tradeOffers = new ArrayList<>();
-    private boolean botToBotEnabled;
-    private double botToBotChatChance;
-    private int botToBotIntervalTicks;
-    private boolean allowBotAlliances;
-    private boolean allowBotResourceSharing;
-    private boolean allowBotSkirmishes;
 
     private boolean chatEnabled;
     private int replyDelayMinTicks;
@@ -208,15 +188,16 @@ public final class ChaosFakePlayersPlugin extends JavaPlugin implements CommandE
         loadAllConfig();
         loadSavedProfiles();
 
-        this.dictionary = new DictionaryEngine(this.phrasePools);
-        this.wordSearchEngine = new WordSearchEngine();
-        this.wordSearchEngine.indexPhrasePools(this.phrasePools);
-        this.conversationComposer = new ConversationComposer(this.wordSearchEngine, this.dictionary);
+        this.dictionary = new FastDictionary(this.phrasePools);
+        this.brain = new HumanBrain();
+        this.tabManager = new TabSyncManager();
 
-        var cmd = getCommand("fakeplayers");
-        if (cmd != null) {
-            cmd.setExecutor(this);
-            cmd.setTabCompleter(this);
+        for (String cmdName : List.of("fakeplayers", "fp")) {
+            var cmd = getCommand(cmdName);
+            if (cmd != null) {
+                cmd.setExecutor(this);
+                cmd.setTabCompleter(this);
+            }
         }
 
         Bukkit.getPluginManager().registerEvents(this, this);
@@ -227,11 +208,10 @@ public final class ChaosFakePlayersPlugin extends JavaPlugin implements CommandE
             for (int i = 0; i < initialCount; i++) {
                 spawnFakePlayer(null, null);
             }
-            formInitialClans();
         }
 
         startTasks();
-        getLogger().info("ChaosFakePlayers запущен. Активных игроков: " + activeBots.size());
+        getLogger().info("ChaosFakePlayers запущено. Активных игроков: " + activeBots.size());
     }
 
     @Override
@@ -269,7 +249,6 @@ public final class ChaosFakePlayersPlugin extends JavaPlugin implements CommandE
         this.pluginEnabled = cfg.getBoolean("general.enabled", true);
         this.showInTab = cfg.getBoolean("general.show-in-tab", true) && cfg.getBoolean("tab-and-online.sync-tab-list", true);
         this.countInServerOnline = cfg.getBoolean("general.count-in-server-online", true) && cfg.getBoolean("tab-and-online.sync-player-count", true);
-        this.forceOnlineStatus = cfg.getBoolean("general.force-online-status", true);
         this.minOnlineBots = Math.max(0, cfg.getInt("general.min-online-bots", 8));
         this.maxOnlineBots = Math.max(this.minOnlineBots, cfg.getInt("general.max-online-bots", 24));
         this.sessionCheckIntervalTicks = Math.max(100, cfg.getInt("general.session-check-interval-ticks", 400));
@@ -312,13 +291,10 @@ public final class ChaosFakePlayersPlugin extends JavaPlugin implements CommandE
         }
 
         this.aiTickRate = Math.max(2, cfg.getInt("survival.ai-tick-rate", 5));
-        this.resourceSearchRadius = Math.max(8, cfg.getInt("survival.resource-search-radius", 32));
+        this.resourceSearchRadius = Math.max(10, cfg.getInt("survival.resource-search-radius", 36));
         this.blockBreakIntervalTicks = Math.max(6, cfg.getInt("survival.block-break-interval-ticks", 16));
         this.woodcuttingEnabled = cfg.getBoolean("survival.woodcutting.enabled", true);
-        this.targetLogsPerSession = Math.max(1, cfg.getInt("survival.woodcutting.target-logs-per-session", 24));
-        this.replantSaplings = cfg.getBoolean("survival.woodcutting.replant-saplings", true);
         this.miningEnabled = cfg.getBoolean("survival.mining.enabled", true);
-        this.targetOresPerSession = Math.max(1, cfg.getInt("survival.mining.target-ores-per-session", 18));
 
         Set<Material> ores = EnumSet.noneOf(Material.class);
         for (String matName : cfg.getStringList("survival.mining.priority-ores")) {
@@ -359,16 +335,16 @@ public final class ChaosFakePlayersPlugin extends JavaPlugin implements CommandE
         this.raidRetreatHealth = Math.max(1.0, cfg.getDouble("raiding.retreat-health-threshold", 5.0));
 
         this.autoReactionsEnabled = cfg.getBoolean("auto-reactions.enabled", true);
-        this.autoReactionCooldownTicks = Math.max(40, cfg.getInt("auto-reactions.cooldown-ticks", 300));
+        this.autoReactionCooldownTicks = Math.max(100, cfg.getInt("auto-reactions.cooldown-ticks", 700));
         this.reactOnKill = cfg.getBoolean("auto-reactions.on-kill.enabled", true);
-        this.reactOnKillChance = clamp01(cfg.getDouble("auto-reactions.on-kill.chance", 0.65));
+        this.reactOnKillChance = clamp01(cfg.getDouble("auto-reactions.on-kill.chance", 0.45));
         this.reactOnHurtOrLowHp = cfg.getBoolean("auto-reactions.on-hurt-or-low-hp.enabled", true);
-        this.reactOnHurtChance = clamp01(cfg.getDouble("auto-reactions.on-hurt-or-low-hp.chance", 0.60));
+        this.reactOnHurtChance = clamp01(cfg.getDouble("auto-reactions.on-hurt-or-low-hp.chance", 0.40));
         this.reactOnNearbyEntity = cfg.getBoolean("auto-reactions.on-nearby-entity.enabled", true);
         this.nearbyEntityRadius = Math.max(3.0, cfg.getDouble("auto-reactions.on-nearby-entity.radius", 12.0));
-        this.reactOnNearbyChance = clamp01(cfg.getDouble("auto-reactions.on-nearby-entity.chance", 0.25));
+        this.reactOnNearbyChance = clamp01(cfg.getDouble("auto-reactions.on-nearby-entity.chance", 0.12));
         this.reactOnChatMentionOrQuestion = cfg.getBoolean("auto-reactions.on-chat-mention-or-question.enabled", true);
-        this.reactOnChatChance = clamp01(cfg.getDouble("auto-reactions.on-chat-mention-or-question.chance", 0.55));
+        this.reactOnChatChance = clamp01(cfg.getDouble("auto-reactions.on-chat-mention-or-question.chance", 0.40));
 
         this.alliancesEnabled = cfg.getBoolean("social.alliances.enabled", true);
         this.maxAlliesPerBot = Math.max(1, cfg.getInt("social.alliances.max-allies-per-bot", 4));
@@ -395,18 +371,11 @@ public final class ChaosFakePlayersPlugin extends JavaPlugin implements CommandE
             this.tradeOffers.add(new TradeOffer(Material.IRON_INGOT, 8, Material.OAK_LOG, 32));
         }
 
-        this.botToBotEnabled = cfg.getBoolean("social.bot-to-bot.enabled", true);
-        this.botToBotChatChance = clamp01(cfg.getDouble("social.bot-to-bot.chat-interaction-chance", 0.55));
-        this.botToBotIntervalTicks = Math.max(900, cfg.getInt("social.bot-to-bot.interaction-interval-ticks", 1800));
-        this.allowBotAlliances = cfg.getBoolean("social.bot-to-bot.allow-bot-alliances", true);
-        this.allowBotResourceSharing = cfg.getBoolean("social.bot-to-bot.allow-bot-resource-sharing", true);
-        this.allowBotSkirmishes = cfg.getBoolean("social.bot-to-bot.allow-bot-skirmishes", true);
-
         this.chatEnabled = cfg.getBoolean("chat.enabled", true);
-        this.replyDelayMinTicks = Math.max(20, cfg.getInt("chat.reply-delay-ticks.min", 40));
-        this.replyDelayMaxTicks = Math.max(this.replyDelayMinTicks, cfg.getInt("chat.reply-delay-ticks.max", 120));
-        this.reactToPlayerChatChance = clamp01(cfg.getDouble("chat.react-to-player-chat-chance", 0.35));
-        this.spontaneousIntervalTicks = Math.max(1600, cfg.getInt("chat.spontaneous-message-interval-ticks", 3200));
+        this.replyDelayMinTicks = Math.max(30, cfg.getInt("chat.reply-delay-ticks.min", 50));
+        this.replyDelayMaxTicks = Math.max(this.replyDelayMinTicks, cfg.getInt("chat.reply-delay-ticks.max", 140));
+        this.reactToPlayerChatChance = clamp01(cfg.getDouble("chat.react-to-player-chat-chance", 0.25));
+        this.spontaneousIntervalTicks = Math.max(5400, cfg.getInt("chat.spontaneous-message-interval-ticks", 6800));
 
         this.phrasePools = new LinkedHashMap<>();
         ConfigurationSection phrasesSec = cfg.getConfigurationSection("chat.phrases");
@@ -432,8 +401,8 @@ public final class ChaosFakePlayersPlugin extends JavaPlugin implements CommandE
         if (this.dictionary != null) {
             this.dictionary.rebuild(this.phrasePools);
         }
-        if (this.wordSearchEngine != null) {
-            this.wordSearchEngine.indexPhrasePools(this.phrasePools);
+        if (this.tabManager != null) {
+            this.tabManager.invalidateCache();
         }
     }
 
@@ -448,7 +417,6 @@ public final class ChaosFakePlayersPlugin extends JavaPlugin implements CommandE
             if (pSec == null) continue;
             SavedBotProfile p = new SavedBotProfile(name);
             p.archetype = pSec.getString("archetype", "miner");
-            p.clanName = pSec.getString("clan", "Вольные");
             p.logsChopped = pSec.getInt("logs-chopped", 0);
             p.oresMined = pSec.getInt("ores-mined", 0);
             p.structuresBuilt = pSec.getInt("structures-built", 0);
@@ -469,7 +437,6 @@ public final class ChaosFakePlayersPlugin extends JavaPlugin implements CommandE
                     k -> new SavedBotProfile(session.nickname)
             );
             p.archetype = session.archetype.name;
-            p.clanName = session.clan != null ? session.clan.displayName : "Вольные";
             p.logsChopped = session.logsChopped;
             p.oresMined = session.oresMined;
             p.structuresBuilt = session.structuresBuilt;
@@ -485,7 +452,6 @@ public final class ChaosFakePlayersPlugin extends JavaPlugin implements CommandE
         for (SavedBotProfile p : savedProfiles.values()) {
             String path = "profiles." + p.nickname;
             profilesConfig.set(path + ".archetype", p.archetype);
-            profilesConfig.set(path + ".clan", p.clanName);
             profilesConfig.set(path + ".logs-chopped", p.logsChopped);
             profilesConfig.set(path + ".ores-mined", p.oresMined);
             profilesConfig.set(path + ".structures-built", p.structuresBuilt);
@@ -517,9 +483,6 @@ public final class ChaosFakePlayersPlugin extends JavaPlugin implements CommandE
 
         this.spontaneousChatTask = Bukkit.getScheduler().runTaskTimer(this, this::tickSpontaneousChat,
                 spontaneousIntervalTicks, spontaneousIntervalTicks);
-
-        this.botToBotTask = Bukkit.getScheduler().runTaskTimer(this, this::tickBotToBotInteractions,
-                botToBotIntervalTicks, botToBotIntervalTicks);
     }
 
     private void stopTasks() {
@@ -527,56 +490,14 @@ public final class ChaosFakePlayersPlugin extends JavaPlugin implements CommandE
         cancelTask(aiTask);
         cancelTask(chatQueueTask);
         cancelTask(spontaneousChatTask);
-        cancelTask(botToBotTask);
         sessionTask = null;
         aiTask = null;
         chatQueueTask = null;
         spontaneousChatTask = null;
-        botToBotTask = null;
     }
 
     private void cancelTask(BukkitTask t) {
         if (t != null) t.cancel();
-    }
-
-    private void formInitialClans() {
-        List<FakePlayerSession> bots = new ArrayList<>(activeBots.values());
-        Collections.shuffle(bots);
-        for (int i = 0; i < bots.size(); i++) {
-            FakePlayerSession bot = bots.get(i);
-            if (bot.clan == null) {
-                ClanDefinition clan = pickClanForSession(bot);
-                assignBotToClan(bot, clan, false);
-            }
-        }
-    }
-
-    private ClanDefinition pickClanForSession(FakePlayerSession bot) {
-        if ("raider".equals(bot.archetype.name)) {
-            return ThreadLocalRandom.current().nextBoolean() ? CLAN_POOL.get(0) : CLAN_POOL.get(1);
-        }
-        if ("builder".equals(bot.archetype.name)) {
-            return ThreadLocalRandom.current().nextBoolean() ? CLAN_POOL.get(2) : CLAN_POOL.get(4);
-        }
-        if ("miner".equals(bot.archetype.name)) {
-            return CLAN_POOL.get(3);
-        }
-        return CLAN_POOL.get(ThreadLocalRandom.current().nextInt(CLAN_POOL.size()));
-    }
-
-    private void assignBotToClan(FakePlayerSession bot, ClanDefinition clan, boolean announce) {
-        if (bot == null || clan == null) return;
-        bot.clan = clan;
-        for (FakePlayerSession other : activeBots.values()) {
-            if (other != bot && other.clan != null && other.clan.key.equals(clan.key)) {
-                bot.allies.add(other.nickname);
-                other.allies.add(bot.nickname);
-            }
-        }
-        if (announce && chatEnabled) {
-            String msg = conversationComposer.composeClanJoin(bot, clan);
-            queueChat(bot, null, msg, 25L);
-        }
     }
 
     private void tickSessions() {
@@ -628,30 +549,8 @@ public final class ChaosFakePlayersPlugin extends JavaPlugin implements CommandE
         Location spawnLoc = findSpawnLocation();
         if (spawnLoc == null || spawnLoc.getWorld() == null) return null;
 
-        Zombie body = spawnLoc.getWorld().spawn(spawnLoc, Zombie.class, z -> {
-            z.customName(Component.text(nick, NamedTextColor.WHITE));
-            z.setCustomNameVisible(false);
-            z.setAI(false);
-            z.setAdult();
-            z.setShouldBurnInDay(false);
-            z.setCanPickupItems(true);
-            z.setRemoveWhenFarAway(false);
-            z.setPersistent(true);
-            z.setSilent(true);
-
-            AttributeInstance maxHp = z.getAttribute(Attribute.MAX_HEALTH);
-            if (maxHp != null) {
-                maxHp.setBaseValue(BOT_MAX_HP);
-                z.setHealth(BOT_MAX_HP);
-            }
-
-            AttributeInstance moveSpeed = z.getAttribute(Attribute.MOVEMENT_SPEED);
-            if (moveSpeed != null) {
-                moveSpeed.setBaseValue(0.28);
-            }
-
-            clearInitialArmorAndGear(z);
-        });
+        LivingEntity body = spawnMannequinOrFallbackBody(spawnLoc, nick);
+        if (body == null) return null;
 
         applySkinRestorerSkin(nick);
 
@@ -660,6 +559,15 @@ public final class ChaosFakePlayersPlugin extends JavaPlugin implements CommandE
 
         UUID playerTabUuid = UUID.nameUUIDFromBytes(("ChaosFakePlayer:" + nick).getBytes(StandardCharsets.UTF_8));
         FakePlayerSession session = new FakePlayerSession(playerTabUuid, body.getUniqueId(), nick, arch, endMs);
+
+        // Абсолютно нульовий старт без ресурсів
+        session.logs = 0;
+        session.ironIngots = 0;
+        session.diamonds = 0;
+        session.enderPearls = 0;
+        session.food = 0;
+        session.saplings = 0;
+
         if (profile != null) {
             session.logsChopped = profile.logsChopped;
             session.oresMined = profile.oresMined;
@@ -669,18 +577,14 @@ public final class ChaosFakePlayersPlugin extends JavaPlugin implements CommandE
             session.visitedNether = profile.visitedNether;
             session.visitedEnd = profile.visitedEnd;
             session.allies.addAll(profile.allies);
-            session.clan = findClanByName(profile.clanName);
-        }
-        if (session.clan == null) {
-            session.clan = pickClanForSession(session);
         }
 
-        session.currentGoal = pickInitialGoal(session);
+        brain.evaluateAndDecide(body, session, System.currentTimeMillis());
         activeBots.put(body.getUniqueId(), session);
         botsByNameLower.put(nick.toLowerCase(Locale.ROOT), session);
 
         if (showInTab) {
-            sendTabPlayerPacket(session, true);
+            tabManager.syncSessionForAll(session, true);
         }
 
         if (broadcastJoinQuit) {
@@ -688,21 +592,56 @@ public final class ChaosFakePlayersPlugin extends JavaPlugin implements CommandE
             Bukkit.broadcast(miniMessage.deserialize(formatted));
         }
 
-        if (chatEnabled && ThreadLocalRandom.current().nextDouble() < 0.30) {
-            queueChat(session, null, conversationComposer.composeGreeting(session), 35L);
-        }
-
         return session;
     }
 
-    private ClanDefinition findClanByName(String name) {
-        if (name == null) return null;
-        for (ClanDefinition c : CLAN_POOL) {
-            if (c.displayName.equalsIgnoreCase(name) || c.key.equalsIgnoreCase(name)) {
-                return c;
-            }
+    private LivingEntity spawnMannequinOrFallbackBody(Location spawnLoc, String nick) {
+        try {
+            Class<?> mannequinClass = Class.forName("org.bukkit.entity.Mannequin");
+            @SuppressWarnings("unchecked")
+            Class<? extends LivingEntity> mClass = (Class<? extends LivingEntity>) mannequinClass;
+            return spawnLoc.getWorld().spawn(spawnLoc, mClass, m -> {
+                m.customName(Component.text(nick, NamedTextColor.WHITE));
+                m.setCustomNameVisible(false);
+                m.setRemoveWhenFarAway(false);
+                m.setPersistent(true);
+                m.setSilent(true);
+
+                AttributeInstance maxHp = m.getAttribute(Attribute.MAX_HEALTH);
+                if (maxHp != null) {
+                    maxHp.setBaseValue(BOT_MAX_HP);
+                    m.setHealth(BOT_MAX_HP);
+                }
+
+                try {
+                    Method setImmovable = mannequinClass.getMethod("setImmovable", boolean.class);
+                    setImmovable.invoke(m, false);
+                } catch (Throwable ignored) {
+                }
+
+                clearInitialArmorAndGear(m);
+            });
+        } catch (Throwable ignored) {
+            return spawnLoc.getWorld().spawn(spawnLoc, org.bukkit.entity.Zombie.class, z -> {
+                z.customName(Component.text(nick, NamedTextColor.WHITE));
+                z.setCustomNameVisible(false);
+                z.setAI(false);
+                z.setAdult();
+                z.setShouldBurnInDay(false);
+                z.setCanPickupItems(true);
+                z.setRemoveWhenFarAway(false);
+                z.setPersistent(true);
+                z.setSilent(true);
+
+                AttributeInstance maxHp = z.getAttribute(Attribute.MAX_HEALTH);
+                if (maxHp != null) {
+                    maxHp.setBaseValue(BOT_MAX_HP);
+                    z.setHealth(BOT_MAX_HP);
+                }
+
+                clearInitialArmorAndGear(z);
+            });
         }
-        return null;
     }
 
     private void applySkinRestorerSkin(String nickname) {
@@ -727,7 +666,6 @@ public final class ChaosFakePlayersPlugin extends JavaPlugin implements CommandE
                     k -> new SavedBotProfile(session.nickname)
             );
             p.archetype = session.archetype.name;
-            p.clanName = session.clan != null ? session.clan.displayName : "Вольные";
             p.logsChopped = session.logsChopped;
             p.oresMined = session.oresMined;
             p.structuresBuilt = session.structuresBuilt;
@@ -740,7 +678,7 @@ public final class ChaosFakePlayersPlugin extends JavaPlugin implements CommandE
         }
 
         if (showInTab) {
-            sendTabPlayerPacket(session, false);
+            tabManager.syncSessionForAll(session, false);
         }
 
         Entity entity = Bukkit.getEntity(session.entityId);
@@ -764,7 +702,7 @@ public final class ChaosFakePlayersPlugin extends JavaPlugin implements CommandE
         }
     }
 
-    private void clearInitialArmorAndGear(Zombie bot) {
+    private void clearInitialArmorAndGear(LivingEntity bot) {
         EntityEquipment eq = bot.getEquipment();
         if (eq == null) return;
         eq.setHelmet(null);
@@ -775,7 +713,7 @@ public final class ChaosFakePlayersPlugin extends JavaPlugin implements CommandE
         eq.setItemInOffHand(null);
     }
 
-    private void craftAndEquipFromInventory(Zombie bot, FakePlayerSession session) {
+    private void craftAndEquipFromInventory(LivingEntity bot, FakePlayerSession session) {
         EntityEquipment eq = bot.getEquipment();
         if (eq == null) return;
 
@@ -819,76 +757,6 @@ public final class ChaosFakePlayersPlugin extends JavaPlugin implements CommandE
         }
     }
 
-    private void sendTabPlayerPacket(FakePlayerSession session, boolean add) {
-        if (!showInTab) return;
-        try {
-            String version = Bukkit.getServer().getClass().getPackage().getName().split("\\.")[3];
-            Class<?> craftPlayerClass = Class.forName("org.bukkit.craftbukkit." + version + ".entity.CraftPlayer");
-
-            Class<?> packetPlayOutPlayerInfoClass = Class.forName("net.minecraft.network.protocol.game.PacketPlayOutPlayerInfo");
-            Class<?> enumPlayerInfoActionClass = Class.forName("net.minecraft.network.protocol.game.PacketPlayOutPlayerInfo$EnumPlayerInfoAction");
-            Class<?> gameProfileClass = Class.forName("com.mojang.authlib.GameProfile");
-            Class<?> iChatBaseComponentClass = Class.forName("net.minecraft.network.chat.IChatBaseComponent");
-            Class<?> craftChatMessageClass = Class.forName("org.bukkit.craftbukkit." + version + ".util.CraftChatMessage");
-
-            Constructor<?> profileCtor = gameProfileClass.getConstructor(UUID.class, String.class);
-            Object profile = profileCtor.newInstance(session.sessionId, session.nickname);
-
-            Object action = add
-                    ? Enum.valueOf((Class<Enum>) enumPlayerInfoActionClass, "ADD_PLAYER")
-                    : Enum.valueOf((Class<Enum>) enumPlayerInfoActionClass, "REMOVE_PLAYER");
-
-            Object displayName = craftChatMessageClass.getMethod("fromStringOrNull", String.class).invoke(null, session.nickname);
-
-            Object packet = packetPlayOutPlayerInfoClass.getConstructor(enumPlayerInfoActionClass, Iterable.class)
-                    .newInstance(action, List.of());
-
-            for (Player viewer : Bukkit.getOnlinePlayers()) {
-                Object handle = craftPlayerClass.getMethod("getHandle").invoke(viewer);
-                Field connField = findField(handle.getClass(), "playerConnection", "c");
-                if (connField != null) {
-                    connField.setAccessible(true);
-                    Object conn = connField.get(handle);
-                    Method sendPacket = findMethod(conn.getClass(), "sendPacket", "a", Class.forName("net.minecraft.network.protocol.Packet"));
-                    if (sendPacket != null) {
-                        sendPacket.invoke(conn, packet);
-                    }
-                }
-            }
-            Objects.requireNonNull(profile);
-            Objects.requireNonNull(iChatBaseComponentClass);
-            Objects.requireNonNull(displayName);
-        } catch (Throwable ignored) {
-            if (forceOnlineStatus) {
-                getLogger().fine((add ? "[TAB] Додано: " : "[TAB] Прибрано: ") + session.nickname);
-            }
-        }
-    }
-
-    private Field findField(Class<?> clazz, String... names) {
-        for (String name : names) {
-            try {
-                return clazz.getField(name);
-            } catch (NoSuchFieldException ignored) {
-                try {
-                    return clazz.getDeclaredField(name);
-                } catch (NoSuchFieldException ignored2) {
-                }
-            }
-        }
-        return null;
-    }
-
-    private Method findMethod(Class<?> clazz, String name1, String name2, Class<?> paramType) {
-        for (String n : new String[]{name1, name2}) {
-            try {
-                return clazz.getMethod(n, paramType);
-            } catch (NoSuchMethodException ignored) {
-            }
-        }
-        return null;
-    }
-
     @EventHandler(priority = EventPriority.NORMAL)
     public void onServerListPing(ServerListPingEvent event) {
         if (!pluginEnabled || !countInServerOnline) return;
@@ -910,15 +778,15 @@ public final class ChaosFakePlayersPlugin extends JavaPlugin implements CommandE
 
         if (showInTab) {
             for (FakePlayerSession botSession : activeBots.values()) {
-                sendTabPlayerPacket(botSession, true);
+                tabManager.sendToViewer(joined, botSession, true);
             }
         }
 
         if (!chatEnabled || activeBots.isEmpty()) return;
-        if (ThreadLocalRandom.current().nextDouble() < 0.40) {
+        if (ThreadLocalRandom.current().nextDouble() < 0.25) {
             List<FakePlayerSession> candidates = new ArrayList<>(activeBots.values());
             FakePlayerSession bot = candidates.get(ThreadLocalRandom.current().nextInt(candidates.size()));
-            String line = conversationComposer.composePlayerJoinReaction(bot, joined.getName());
+            String line = formatPhrase(pickRandom("greetings"), joined.getName(), null);
             queueChat(bot, joined.getName(), line, 55L);
         }
     }
@@ -936,42 +804,36 @@ public final class ChaosFakePlayersPlugin extends JavaPlugin implements CommandE
         String rawMessage = event.getMessage();
         if (rawMessage == null || rawMessage.isBlank()) return;
 
-        MessageContext ctx = analyzeIncomingMessage(sender.getName(), false, rawMessage);
+        MessageContext ctx = analyzeIncomingMessage(sender.getName(), rawMessage);
 
+        List<FakePlayerSession> responders = new ArrayList<>();
         for (FakePlayerSession bot : activeBots.values()) {
             boolean mentionedDirectly = ctx.mentionedNamesLower.contains(bot.nickname.toLowerCase(Locale.ROOT));
             double effectiveChance = reactOnChatMentionOrQuestion
                     ? Math.min(1.0, reactToPlayerChatChance * 0.5 + reactOnChatChance * 0.5)
                     : reactToPlayerChatChance;
-            double chance = mentionedDirectly
-                    ? Math.min(1.0, effectiveChance + 0.25)
-                    : effectiveChance;
+            double chance = mentionedDirectly ? 1.0 : effectiveChance;
 
-            if (!mentionedDirectly && ThreadLocalRandom.current().nextDouble() > chance) {
-                continue;
+            if (mentionedDirectly || ThreadLocalRandom.current().nextDouble() <= chance) {
+                responders.add(bot);
             }
+        }
 
-            if (ctx.intent == MessageIntent.UNKNOWN) {
-                bot.thinkingUntilEpochMs = System.currentTimeMillis() + 3_500L;
-                bot.lastUnknownPrompt = rawMessage;
-                long thinkDelay = replyDelayMaxTicks + ThreadLocalRandom.current().nextInt(35, 85);
-                String confusedReply = conversationComposer.composeThoughtfulReply(bot, sender.getName(), rawMessage);
-                queueChat(bot, sender.getName(), confusedReply, thinkDelay);
-                continue;
-            }
+        if (responders.isEmpty()) return;
 
-            applyIntentReactionToBot(bot, ctx);
-            long delay = ThreadLocalRandom.current().nextInt(replyDelayMinTicks, replyDelayMaxTicks + 1);
-            String reply = conversationComposer.composeReply(bot, ctx);
-            if (reply != null && !reply.isBlank()) {
-                queueChat(bot, sender.getName(), reply, delay);
-            }
+        FakePlayerSession chosenBot = responders.get(ThreadLocalRandom.current().nextInt(responders.size()));
+        applyIntentReactionToBot(chosenBot, ctx);
+
+        long delay = ThreadLocalRandom.current().nextInt(replyDelayMinTicks, replyDelayMaxTicks + 1);
+        String reply = dictionary.composeHumanReply(chosenBot, ctx);
+        if (reply != null && !reply.isBlank()) {
+            queueChat(chosenBot, sender.getName(), reply, delay);
         }
     }
 
-    private MessageContext analyzeIncomingMessage(String senderName, boolean fromBot, String rawText) {
+    private MessageContext analyzeIncomingMessage(String senderName, String rawText) {
         String lower = rawText.toLowerCase(Locale.ROOT).trim();
-        Set<String> tokens = new LinkedHashSet<>(Arrays.asList(WORD_SPLIT_PATTERN.split(lower)));
+        Set<String> tokens = new LinkedHashSet<>(Arrays.asList(SPLIT_PATTERN.split(lower)));
         tokens.removeIf(String::isBlank);
 
         Set<String> mentionedLower = new HashSet<>();
@@ -987,14 +849,14 @@ public final class ChaosFakePlayersPlugin extends JavaPlugin implements CommandE
         }
 
         MessageIntent intent = dictionary.detectIntent(lower, tokens);
-        String topic = dictionary.detectTopic(lower, tokens);
+        String topic = dictionary.detectTopic(tokens);
 
-        return new MessageContext(senderName, fromBot, rawText, lower, tokens, mentionedLower, intent, topic);
+        return new MessageContext(senderName, rawText, lower, tokens, mentionedLower, intent, topic);
     }
 
     private void applyIntentReactionToBot(FakePlayerSession bot, MessageContext ctx) {
         switch (ctx.intent) {
-            case ALLIANCE, CLAN -> {
+            case ALLIANCE -> {
                 if (alliancesEnabled && bot.allies.size() < maxAlliesPerBot
                         && ThreadLocalRandom.current().nextDouble() < acceptPlayerAllyChance) {
                     bot.allies.add(ctx.senderName);
@@ -1007,7 +869,7 @@ public final class ChaosFakePlayersPlugin extends JavaPlugin implements CommandE
                 }
             }
             case RAID_OR_PVP -> {
-                if (pvpEnabled && bot.archetype.aggressiveness >= 0.30) {
+                if (pvpEnabled) {
                     bot.currentGoal = BotGoal.PVP_HUNT;
                     Player targetPlayer = Bukkit.getPlayerExact(ctx.senderName);
                     if (targetPlayer != null && targetPlayer.isOnline()) {
@@ -1031,61 +893,28 @@ public final class ChaosFakePlayersPlugin extends JavaPlugin implements CommandE
 
     private void tickSpontaneousChat() {
         if (!pluginEnabled || !chatEnabled || activeBots.isEmpty()) return;
+        if (ThreadLocalRandom.current().nextDouble() > 0.30) return;
+
         List<FakePlayerSession> list = new ArrayList<>(activeBots.values());
         FakePlayerSession speaker = list.get(ThreadLocalRandom.current().nextInt(list.size()));
 
         Player onlinePlayer = pickRandomRealOnlinePlayer();
-        String line = conversationComposer.composeSpontaneousLine(speaker, onlinePlayer != null ? onlinePlayer.getName() : null);
-        queueChat(speaker, null, line, 15L);
-    }
+        String category = switch (speaker.currentGoal) {
+            case MINE_ORES -> "mining";
+            case CHOP_WOOD -> "woodcutting";
+            case BUILD_SHELTER -> "building";
+            case GO_NETHER, GO_END -> "nether-and-end";
+            case RAID_BASES -> "raiding";
+            case TRADE_PLAYERS -> "trade-offers";
+            case FORM_ALLIANCE -> "alliance-offers";
+            case PVP_HUNT -> "pvp-taunts";
+        };
 
-    private void tickBotToBotInteractions() {
-        if (!pluginEnabled || !chatEnabled || !botToBotEnabled || activeBots.size() < 2) return;
-        if (ThreadLocalRandom.current().nextDouble() > botToBotChatChance) return;
-
-        List<FakePlayerSession> list = new ArrayList<>(activeBots.values());
-        Collections.shuffle(list);
-        FakePlayerSession first = list.get(0);
-        FakePlayerSession second = list.get(1);
-
-        boolean sameClan = first.clan != null && second.clan != null && first.clan.key.equals(second.clan.key);
-
-        if (allowBotAlliances && !sameClan && ThreadLocalRandom.current().nextDouble() < 0.25) {
-            ClanDefinition targetClan = first.clan != null ? first.clan : pickClanForSession(first);
-            assignBotToClan(first, targetClan, false);
-            assignBotToClan(second, targetClan, false);
-            sameClan = true;
-        }
-
-        String line = conversationComposer.composeBotToBotOpening(first, second, sameClan);
-        queueChat(first, null, line, 10L);
-
-        if (allowBotResourceSharing && sameClan) {
-            shareResourceBetweenBots(first, second);
-        }
-
-        // Несподівані сутички між різними кланами або заради ресурсів
-        if (allowBotSkirmishes && !sameClan && !first.allies.contains(second.nickname)) {
-            double skirmishRoll = ThreadLocalRandom.current().nextDouble();
-            if (skirmishRoll < 0.30 || ("raider".equals(first.archetype.name) && skirmishRoll < 0.55)) {
-                first.combatTargetId = second.entityId;
-                first.currentGoal = BotGoal.PVP_HUNT;
-            }
-        }
-
-        String reply = conversationComposer.composeBotToBotReply(second, first, sameClan);
-        long replyDelay = ThreadLocalRandom.current().nextInt(replyDelayMinTicks, replyDelayMaxTicks + 1);
-        queueChat(second, null, reply, replyDelay);
-    }
-
-    private void shareResourceBetweenBots(FakePlayerSession from, FakePlayerSession to) {
-        if (from.logs > 4 && to.logs < 4) {
-            from.logs -= 2;
-            to.logs += 2;
-        } else if (from.ironIngots > 3 && to.ironIngots < 2) {
-            from.ironIngots -= 1;
-            to.ironIngots += 1;
-        }
+        String rawPhrase = pickRandom(category);
+        String formatted = formatPhrase(rawPhrase,
+                onlinePlayer != null ? onlinePlayer.getName() : speaker.nickname,
+                onlinePlayer != null ? onlinePlayer.getName() : "игрок");
+        queueChat(speaker, null, formatted, 20L);
     }
 
     private void tickChatQueue() {
@@ -1116,7 +945,7 @@ public final class ChaosFakePlayersPlugin extends JavaPlugin implements CommandE
 
     private void queueChat(FakePlayerSession bot, String targetPlayerName, String message, long delayTicks) {
         if (!chatEnabled || bot == null || message == null || message.isBlank()) return;
-        long delayMs = Math.max(250L, delayTicks * 50L);
+        long delayMs = Math.max(300L, delayTicks * 50L);
         chatQueue.add(new PendingChatReply(bot.entityId, targetPlayerName, message, System.currentTimeMillis() + delayMs));
     }
 
@@ -1142,13 +971,17 @@ public final class ChaosFakePlayersPlugin extends JavaPlugin implements CommandE
 
         for (FakePlayerSession session : new ArrayList<>(activeBots.values())) {
             Entity raw = Bukkit.getEntity(session.entityId);
-            if (!(raw instanceof Zombie bot) || !bot.isValid() || bot.isDead()) {
+            if (!(raw instanceof LivingEntity bot) || !bot.isValid() || bot.isDead()) {
                 continue;
             }
 
-            if (now < session.thinkingUntilEpochMs) {
-                bot.setVelocity(new Vector(0, bot.getVelocity().getY(), 0));
-                continue;
+            if (now >= session.nextDecisionEpochMs) {
+                brain.evaluateAndDecide(bot, session, now);
+            }
+
+            if (session.food > 0 && bot.getHealth() < BOT_MAX_HP - 2.0) {
+                session.food--;
+                bot.setHealth(Math.min(BOT_MAX_HP, bot.getHealth() + 4.0));
             }
 
             craftAndEquipFromInventory(bot, session);
@@ -1181,22 +1014,22 @@ public final class ChaosFakePlayersPlugin extends JavaPlugin implements CommandE
         }
     }
 
-    private void handleAutoReactions(Zombie bot, FakePlayerSession session, long now) {
+    private void handleAutoReactions(LivingEntity bot, FakePlayerSession session, long now) {
         if (now < session.nextAutoReactionEpochMs) return;
 
         if (reactOnNearbyEntity && ThreadLocalRandom.current().nextDouble() < reactOnNearbyChance) {
             for (Entity near : bot.getNearbyEntities(nearbyEntityRadius, nearbyEntityRadius, nearbyEntityRadius)) {
                 if (near instanceof Player p && !botsByNameLower.containsKey(p.getName().toLowerCase(Locale.ROOT))) {
                     session.nextAutoReactionEpochMs = now + autoReactionCooldownTicks * 50L;
-                    String line = conversationComposer.composeNearbyPlayerLine(session, p.getName());
-                    queueChat(session, p.getName(), line, 25L);
+                    String line = formatPhrase(pickRandom("ask-owner-and-players"), p.getName(), p.getName());
+                    queueChat(session, p.getName(), line, 30L);
                     break;
                 }
             }
         }
     }
 
-    private void tickRaidBehavior(Zombie bot, FakePlayerSession session, long now) {
+    private void tickRaidBehavior(LivingEntity bot, FakePlayerSession session, long now) {
         if (!raidingEnabled || session.raidsCompleted >= maxRaidsPerSession) {
             session.currentGoal = BotGoal.MINE_ORES;
             return;
@@ -1216,9 +1049,6 @@ public final class ChaosFakePlayersPlugin extends JavaPlugin implements CommandE
             }
             session.activeRaidTargetLoc = foundBase;
             session.lastRaidEpochMs = now;
-            if (chatEnabled && ThreadLocalRandom.current().nextDouble() < 0.35) {
-                queueChat(session, null, conversationComposer.composeTopicLine(session, "raiding", null), 20L);
-            }
         }
 
         Location targetLoc = session.activeRaidTargetLoc;
@@ -1229,7 +1059,7 @@ public final class ChaosFakePlayersPlugin extends JavaPlugin implements CommandE
 
         double distSq = bot.getLocation().distanceSquared(targetLoc);
         if (distSq > 9.0) {
-            moveToward(bot, targetLoc, 0.30);
+            walkStepWithJump(bot, targetLoc, 0.28);
             return;
         }
 
@@ -1271,14 +1101,9 @@ public final class ChaosFakePlayersPlugin extends JavaPlugin implements CommandE
         session.activeRaidTargetLoc = null;
     }
 
-    private void tickMiningBehavior(Zombie bot, FakePlayerSession session, long now) {
+    private void tickMiningBehavior(LivingEntity bot, FakePlayerSession session, long now) {
         if (!miningEnabled) {
             session.currentGoal = BotGoal.CHOP_WOOD;
-            return;
-        }
-
-        if (session.oresMined >= targetOresPerSession) {
-            session.currentGoal = netherEnabled ? BotGoal.GO_NETHER : BotGoal.BUILD_SHELTER;
             return;
         }
 
@@ -1287,20 +1112,15 @@ public final class ChaosFakePlayersPlugin extends JavaPlugin implements CommandE
         }
 
         if (session.targetBlockLoc == null) {
-            Location stepDown = bot.getLocation().clone().add(bot.getLocation().getDirection().multiply(2.0)).add(0, -1, 0);
-            Block b = stepDown.getBlock();
-            if (!b.isPassable() && b.getType() != Material.BEDROCK && now - session.lastBlockActionMs >= blockBreakIntervalTicks * 50L) {
-                session.lastBlockActionMs = now;
-                bot.swingMainHand();
-                b.breakNaturally();
-            }
-            moveToward(bot, bot.getLocation().add(bot.getLocation().getDirection().multiply(4.0)), 0.25);
+            Location dest = session.waypointLoc != null ? session.waypointLoc
+                    : bot.getLocation().clone().add(bot.getLocation().getDirection().multiply(6.0));
+            walkStepWithJump(bot, dest, 0.26);
             return;
         }
 
         Location oreLoc = session.targetBlockLoc;
         if (bot.getLocation().distanceSquared(oreLoc) > 9.0) {
-            moveToward(bot, oreLoc, 0.28);
+            walkStepWithJump(bot, oreLoc, 0.28);
             return;
         }
 
@@ -1318,20 +1138,16 @@ public final class ChaosFakePlayersPlugin extends JavaPlugin implements CommandE
                 oreBlock.breakNaturally();
                 session.oresMined++;
                 session.targetBlockLoc = null;
+                session.waypointLoc = null;
             } else {
                 session.targetBlockLoc = null;
             }
         }
     }
 
-    private void tickWoodcuttingBehavior(Zombie bot, FakePlayerSession session, long now) {
+    private void tickWoodcuttingBehavior(LivingEntity bot, FakePlayerSession session, long now) {
         if (!woodcuttingEnabled) {
             session.currentGoal = BotGoal.MINE_ORES;
-            return;
-        }
-
-        if (session.logsChopped >= targetLogsPerSession) {
-            session.currentGoal = buildingEnabled ? BotGoal.BUILD_SHELTER : BotGoal.MINE_ORES;
             return;
         }
 
@@ -1346,7 +1162,7 @@ public final class ChaosFakePlayersPlugin extends JavaPlugin implements CommandE
 
         Location logLoc = session.targetBlockLoc;
         if (bot.getLocation().distanceSquared(logLoc) > 9.0) {
-            moveToward(bot, logLoc, 0.28);
+            walkStepWithJump(bot, logLoc, 0.28);
             return;
         }
 
@@ -1358,17 +1174,20 @@ public final class ChaosFakePlayersPlugin extends JavaPlugin implements CommandE
                 logBlock.breakNaturally();
                 session.logsChopped++;
                 session.logs += 2;
-                if (replantSaplings && logBlock.getRelative(0, -1, 0).getType().isSolid()) {
+                session.saplings += 1;
+                session.food += 1;
+                if (logBlock.getRelative(0, -1, 0).getType().isSolid()) {
                     logBlock.setType(Material.OAK_SAPLING, false);
                 }
                 session.targetBlockLoc = null;
+                session.waypointLoc = null;
             } else {
                 session.targetBlockLoc = null;
             }
         }
     }
 
-    private void tickBuildingBehavior(Zombie bot, FakePlayerSession session, long now) {
+    private void tickBuildingBehavior(LivingEntity bot, FakePlayerSession session, long now) {
         if (!buildingEnabled || session.structuresBuilt >= maxStructuresPerBot || allowedBuildMaterials.isEmpty()) {
             session.currentGoal = BotGoal.MINE_ORES;
             return;
@@ -1396,16 +1215,12 @@ public final class ChaosFakePlayersPlugin extends JavaPlugin implements CommandE
             }
         }
 
-        Block torchSpot = base.clone().add(1, 0, 1).getBlock();
-        if (torchSpot.getType().isAir()) {
-            torchSpot.setType(Material.TORCH, false);
-        }
-
         session.structuresBuilt++;
+        session.waypointLoc = null;
         session.currentGoal = BotGoal.MINE_ORES;
     }
 
-    private void tickDimensionGoal(Zombie bot, FakePlayerSession session, boolean nether) {
+    private void tickDimensionGoal(LivingEntity bot, FakePlayerSession session, boolean nether) {
         if (nether) {
             if (!netherEnabled || session.ironIngots < netherRequiredIron) {
                 session.currentGoal = BotGoal.MINE_ORES;
@@ -1418,9 +1233,6 @@ public final class ChaosFakePlayersPlugin extends JavaPlugin implements CommandE
             if (netherWorld != null && !bot.getWorld().equals(netherWorld)) {
                 bot.teleport(new Location(netherWorld, 0, 66, 0));
                 session.visitedNether = true;
-                if (chatEnabled) {
-                    sendPhrase(session, "nether-and-end", null, null);
-                }
             }
             session.currentGoal = endEnabled ? BotGoal.GO_END : BotGoal.MINE_ORES;
         } else {
@@ -1435,74 +1247,42 @@ public final class ChaosFakePlayersPlugin extends JavaPlugin implements CommandE
             if (endWorld != null && !bot.getWorld().equals(endWorld)) {
                 bot.teleport(new Location(endWorld, 100, 50, 0));
                 session.visitedEnd = true;
-                if (chatEnabled) {
-                    sendPhrase(session, "nether-and-end", null, null);
-                }
             }
             session.currentGoal = BotGoal.MINE_ORES;
         }
     }
 
-    private void tickTradeBehavior(Zombie bot, FakePlayerSession session) {
+    private void tickTradeBehavior(LivingEntity bot, FakePlayerSession session) {
         if (!tradingEnabled) {
             session.currentGoal = BotGoal.MINE_ORES;
             return;
         }
         Player nearest = findNearestPlayer(bot.getLocation(), maxTradeDistance * 2.0);
         if (nearest != null) {
-            moveToward(bot, nearest.getLocation(), 0.25);
+            walkStepWithJump(bot, nearest.getLocation(), 0.25);
         } else {
             session.currentGoal = BotGoal.MINE_ORES;
         }
     }
 
-    private void tickRoamOrHunt(Zombie bot, FakePlayerSession session) {
-        // Знаходимо інших ботів чи гравців поблизу для несподіваного нападу або взаємодії
-        if (pvpEnabled) {
-            double attackProb = "raider".equals(session.archetype.name)
-                    ? Math.max(0.18, randomAttackChance * 0.45)
-                    : 0.06;
-            if (ThreadLocalRandom.current().nextDouble() < attackProb) {
-                LivingEntity candidate = findCombatCandidateNearBot(bot, session, 18.0);
-                if (candidate != null) {
-                    session.combatTargetId = candidate.getUniqueId();
-                    if (chatEnabled && ThreadLocalRandom.current().nextDouble() < 0.45) {
-                        queueChat(session, null, conversationComposer.composeAmbushLine(session, candidate.getName()), 10L);
-                    }
-                    return;
-                }
+    private void tickRoamOrHunt(LivingEntity bot, FakePlayerSession session) {
+        if (pvpEnabled && ThreadLocalRandom.current().nextDouble() < randomAttackChance * 0.12) {
+            LivingEntity candidate = findHostileOrPlayerTarget(bot, session, 16.0);
+            if (candidate != null) {
+                session.combatTargetId = candidate.getUniqueId();
+                return;
             }
         }
 
-        double angle = ThreadLocalRandom.current().nextDouble() * Math.PI * 2.0;
-        Location wanderDest = bot.getLocation().clone().add(Math.cos(angle) * 5.0, 0, Math.sin(angle) * 5.0);
-        moveToward(bot, wanderDest, 0.24);
-    }
-
-    private LivingEntity findCombatCandidateNearBot(Zombie bot, FakePlayerSession session, double radius) {
-        for (Entity e : bot.getNearbyEntities(radius, radius, radius)) {
-            if (!(e instanceof LivingEntity living) || !living.isValid() || living.isDead()) continue;
-            if (living.getUniqueId().equals(bot.getUniqueId())) continue;
-
-            FakePlayerSession otherBot = activeBots.get(living.getUniqueId());
-            if (otherBot != null) {
-                // Не нападаємо на свій клан чи союзників
-                if (session.allies.contains(otherBot.nickname)) continue;
-                if (session.clan != null && otherBot.clan != null && session.clan.key.equals(otherBot.clan.key)) continue;
-                return living;
-            }
-
-            if (living instanceof Player p) {
-                if (p.getGameMode() == GameMode.CREATIVE || p.getGameMode() == GameMode.SPECTATOR) continue;
-                if (protectAllies && session.allies.contains(p.getName())) continue;
-                if (ignoreUnarmoredPlayers && isUnarmored(p)) continue;
-                return p;
-            }
+        if (session.waypointLoc == null) {
+            brain.evaluateAndDecide(bot, session, System.currentTimeMillis());
         }
-        return null;
+        if (session.waypointLoc != null) {
+            walkStepWithJump(bot, session.waypointLoc, 0.26);
+        }
     }
 
-    private LivingEntity resolveCombatTarget(Zombie bot, FakePlayerSession session) {
+    private LivingEntity resolveCombatTarget(LivingEntity bot, FakePlayerSession session) {
         if (session.combatTargetId == null) return null;
         Entity e = Bukkit.getEntity(session.combatTargetId);
         if (!(e instanceof LivingEntity living) || !living.isValid() || living.isDead()) {
@@ -1517,15 +1297,10 @@ public final class ChaosFakePlayersPlugin extends JavaPlugin implements CommandE
             session.combatTargetId = null;
             return null;
         }
-        FakePlayerSession otherBot = activeBots.get(living.getUniqueId());
-        if (otherBot != null && session.clan != null && otherBot.clan != null && session.clan.key.equals(otherBot.clan.key)) {
-            session.combatTargetId = null;
-            return null;
-        }
         return living;
     }
 
-    private void performMeleeAttack(Zombie bot, FakePlayerSession session, LivingEntity target, long now) {
+    private void performMeleeAttack(LivingEntity bot, FakePlayerSession session, LivingEntity target, long now) {
         Vector dir = target.getLocation().toVector().subtract(bot.getLocation().toVector());
         if (dir.lengthSquared() > 0.0001) {
             Location look = bot.getLocation().clone().setDirection(dir);
@@ -1534,7 +1309,7 @@ public final class ChaosFakePlayersPlugin extends JavaPlugin implements CommandE
 
         double distSq = bot.getLocation().distanceSquared(target.getLocation());
         if (distSq > 2.9 * 2.9) {
-            moveToward(bot, target.getLocation(), 0.33);
+            walkStepWithJump(bot, target.getLocation(), 0.30);
             return;
         }
 
@@ -1546,42 +1321,37 @@ public final class ChaosFakePlayersPlugin extends JavaPlugin implements CommandE
         }
     }
 
-    private void retreatBot(Zombie bot, FakePlayerSession session) {
+    private void retreatBot(LivingEntity bot, FakePlayerSession session) {
         session.combatTargetId = null;
         double angle = ThreadLocalRandom.current().nextDouble() * Math.PI * 2.0;
-        Location escape = bot.getLocation().clone().add(Math.cos(angle) * 8.0, 0, Math.sin(angle) * 8.0);
-        moveToward(bot, escape, 0.34);
+        Location escape = bot.getLocation().clone().add(Math.cos(angle) * 9.0, 0, Math.sin(angle) * 9.0);
+        walkStepWithJump(bot, escape, 0.32);
 
         long now = System.currentTimeMillis();
         if (autoReactionsEnabled && reactOnHurtOrLowHp && now >= session.nextAutoReactionEpochMs
                 && ThreadLocalRandom.current().nextDouble() < reactOnHurtChance) {
             session.nextAutoReactionEpochMs = now + autoReactionCooldownTicks * 50L;
-            queueChat(session, null, conversationComposer.composeTopicLine(session, "reactions-on-hurt", null), 10L);
+            queueChat(session, null, pickRandom("reactions-on-hurt"), 15L);
         }
     }
 
     @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
     public void onBotDamaged(EntityDamageEvent event) {
-        if (!(event.getEntity() instanceof Zombie bot)) return;
+        LivingEntity bot = activeBots.containsKey(event.getEntity().getUniqueId())
+                ? (LivingEntity) event.getEntity()
+                : null;
+        if (bot == null) return;
         FakePlayerSession session = activeBots.get(bot.getUniqueId());
         if (session == null) return;
 
         if (event instanceof EntityDamageByEntityEvent byEntity && byEntity.getDamager() instanceof LivingEntity attacker) {
-            if (attacker instanceof Player p && botsByNameLower.containsKey(p.getName().toLowerCase(Locale.ROOT))) {
-                FakePlayerSession attackerBot = botsByNameLower.get(p.getName().toLowerCase(Locale.ROOT));
-                if (attackerBot != null && !session.allies.contains(attackerBot.nickname)) {
-                    session.combatTargetId = attackerBot.entityId;
-                }
-            } else {
-                // Будь-який архетип (builder, miner, explorer, raider) контратакує та відбивається
+            if (!(attacker instanceof Player p && botsByNameLower.containsKey(p.getName().toLowerCase(Locale.ROOT)))) {
                 session.combatTargetId = attacker.getUniqueId();
-            }
-
-            if (helpAllyInCombat) {
-                for (FakePlayerSession allyBot : activeBots.values()) {
-                    if (allyBot.allies.contains(session.nickname)
-                            || (session.clan != null && allyBot.clan != null && session.clan.key.equals(allyBot.clan.key))) {
-                        allyBot.combatTargetId = attacker.getUniqueId();
+                if (helpAllyInCombat) {
+                    for (FakePlayerSession allyBot : activeBots.values()) {
+                        if (allyBot.allies.contains(session.nickname)) {
+                            allyBot.combatTargetId = attacker.getUniqueId();
+                        }
                     }
                 }
             }
@@ -1595,14 +1365,9 @@ public final class ChaosFakePlayersPlugin extends JavaPlugin implements CommandE
         LivingEntity dead = event.getEntity();
         FakePlayerSession deadBot = activeBots.get(dead.getUniqueId());
         if (deadBot != null) {
-            // Випадають накопичені ресурси при смерті бота
             populateBotDeathDrops(event.getDrops(), deadBot);
-
-            // Повідомлення про смерть у стилі гравців
             String deathMessage = buildPlayerLikeDeathMessage(deadBot, dead.getLastDamageCause());
             Bukkit.broadcast(Component.text(deathMessage, NamedTextColor.GRAY));
-
-            // При смерті бот одразу виходить та повертається через 3 хвилини
             despawnFakePlayer(deadBot, broadcastJoinQuit, true, true);
             return;
         }
@@ -1613,47 +1378,30 @@ public final class ChaosFakePlayersPlugin extends JavaPlugin implements CommandE
             if (killerBot != null) {
                 killerBot.killsCount++;
                 killerBot.enderPearls += 1;
-                killerBot.ironIngots += 2;
+                killerBot.food += 2;
                 if (autoReactionsEnabled && reactOnKill && ThreadLocalRandom.current().nextDouble() < reactOnKillChance) {
-                    queueChat(killerBot, dead.getName(), conversationComposer.composeTopicLine(killerBot, "reactions-on-kill", dead.getName()), 15L);
+                    queueChat(killerBot, dead.getName(), pickRandom("reactions-on-kill"), 20L);
                 }
             }
         }
     }
 
     private void populateBotDeathDrops(List<ItemStack> drops, FakePlayerSession bot) {
-        if (bot.logs > 0) {
-            drops.add(new ItemStack(Material.OAK_LOG, Math.min(32, Math.max(1, bot.logs))));
-        } else {
-            drops.add(new ItemStack(Material.OAK_PLANKS, ThreadLocalRandom.current().nextInt(4, 13)));
-        }
-
-        if (bot.ironIngots > 0) {
-            drops.add(new ItemStack(Material.IRON_INGOT, Math.min(16, Math.max(1, bot.ironIngots))));
-        }
-
-        if (bot.diamonds > 0) {
-            drops.add(new ItemStack(Material.DIAMOND, Math.min(8, Math.max(1, bot.diamonds))));
-        }
-
-        if (bot.enderPearls > 0) {
-            drops.add(new ItemStack(Material.ENDER_PEARL, Math.min(8, Math.max(1, bot.enderPearls))));
-        }
-
-        drops.add(new ItemStack(Material.COOKED_BEEF, ThreadLocalRandom.current().nextInt(2, 7)));
+        if (bot.logs > 0) drops.add(new ItemStack(Material.OAK_LOG, Math.min(24, bot.logs)));
+        if (bot.ironIngots > 0) drops.add(new ItemStack(Material.IRON_INGOT, Math.min(12, bot.ironIngots)));
+        if (bot.diamonds > 0) drops.add(new ItemStack(Material.DIAMOND, Math.min(6, bot.diamonds)));
+        if (bot.enderPearls > 0) drops.add(new ItemStack(Material.ENDER_PEARL, Math.min(6, bot.enderPearls)));
+        if (bot.food > 0) drops.add(new ItemStack(Material.COOKED_BEEF, Math.min(8, bot.food)));
     }
 
     private String buildPlayerLikeDeathMessage(FakePlayerSession deadBot, EntityDamageEvent lastDamage) {
-        if (lastDamage instanceof EntityDamageByEntityEvent byEntity) {
-            Entity damager = byEntity.getDamager();
-            if (damager instanceof LivingEntity attacker) {
-                String attackerName = resolveDisplayName(attacker);
-                ItemStack weapon = attacker.getEquipment() != null ? attacker.getEquipment().getItemInMainHand() : null;
-                if (weapon != null && !weapon.getType().isAir()) {
-                    return deadBot.nickname + " был убит " + attackerName + " используя " + prettifyMaterial(weapon.getType());
-                }
-                return deadBot.nickname + " был убит " + attackerName;
+        if (lastDamage instanceof EntityDamageByEntityEvent byEntity && byEntity.getDamager() instanceof LivingEntity attacker) {
+            String attackerName = resolveDisplayName(attacker);
+            ItemStack weapon = attacker.getEquipment() != null ? attacker.getEquipment().getItemInMainHand() : null;
+            if (weapon != null && !weapon.getType().isAir()) {
+                return deadBot.nickname + " был убит " + attackerName + " используя " + prettifyMaterial(weapon.getType());
             }
+            return deadBot.nickname + " был убит " + attackerName;
         }
 
         EntityDamageEvent.DamageCause cause = lastDamage != null ? lastDamage.getCause() : EntityDamageEvent.DamageCause.CUSTOM;
@@ -1723,15 +1471,15 @@ public final class ChaosFakePlayersPlugin extends JavaPlugin implements CommandE
         if (overworld == null) return null;
 
         Location spawn = overworld.getSpawnLocation();
-        int dx = ThreadLocalRandom.current().nextInt(-5, 6);
-        int dz = ThreadLocalRandom.current().nextInt(-5, 6);
+        int dx = ThreadLocalRandom.current().nextInt(-4, 5);
+        int dz = ThreadLocalRandom.current().nextInt(-4, 5);
         int x = spawn.getBlockX() + dx;
         int z = spawn.getBlockZ() + dz;
         int y = overworld.getHighestBlockYAt(x, z) + 1;
         return new Location(overworld, x + 0.5, y, z + 0.5);
     }
 
-    private Location findNearestBlock(Location origin, int radius, java.util.function.Predicate<Material> matcher) {
+    private Location findNearestBlock(Location origin, int radius, Predicate<Material> matcher) {
         World world = origin.getWorld();
         if (world == null) return null;
         int ox = origin.getBlockX();
@@ -1741,9 +1489,9 @@ public final class ChaosFakePlayersPlugin extends JavaPlugin implements CommandE
         Location best = null;
         double bestDistSq = Double.MAX_VALUE;
 
-        int r = Math.min(radius, 18);
+        int r = Math.min(radius, 22);
         for (int dx = -r; dx <= r; dx++) {
-            for (int dy = -8; dy <= 8; dy++) {
+            for (int dy = -6; dy <= 8; dy++) {
                 for (int dz = -r; dz <= r; dz++) {
                     Block b = world.getBlockAt(ox + dx, oy + dy, oz + dz);
                     if (matcher.test(b.getType())) {
@@ -1775,8 +1523,18 @@ public final class ChaosFakePlayersPlugin extends JavaPlugin implements CommandE
         return priorityOres.contains(mat);
     }
 
-    private LivingEntity findHostileOrPlayerTarget(Zombie bot, FakePlayerSession session, double radius) {
-        return findCombatCandidateNearBot(bot, session, radius);
+    private LivingEntity findHostileOrPlayerTarget(LivingEntity bot, FakePlayerSession session, double radius) {
+        for (Entity e : bot.getNearbyEntities(radius, radius, radius)) {
+            if (!(e instanceof LivingEntity living) || !living.isValid() || living.isDead()) continue;
+            if (activeBots.containsKey(living.getUniqueId())) continue;
+            if (living instanceof Player p) {
+                if (p.getGameMode() == GameMode.CREATIVE || p.getGameMode() == GameMode.SPECTATOR) continue;
+                if (protectAllies && session.allies.contains(p.getName())) continue;
+                if (ignoreUnarmoredPlayers && isUnarmored(p)) continue;
+                return p;
+            }
+        }
+        return null;
     }
 
     private boolean isUnarmored(Player p) {
@@ -1810,7 +1568,7 @@ public final class ChaosFakePlayersPlugin extends JavaPlugin implements CommandE
         return realPlayers.get(ThreadLocalRandom.current().nextInt(realPlayers.size()));
     }
 
-    private void moveToward(LivingEntity bot, Location dest, double speed) {
+    private void walkStepWithJump(LivingEntity bot, Location dest, double speed) {
         Location cur = bot.getLocation();
         Vector delta = dest.toVector().subtract(cur.toVector());
         delta.setY(0);
@@ -1818,12 +1576,23 @@ public final class ChaosFakePlayersPlugin extends JavaPlugin implements CommandE
             bot.setVelocity(new Vector(0, bot.getVelocity().getY(), 0));
             return;
         }
-        Vector dir = delta.normalize().multiply(speed);
+
+        Vector unit = delta.normalize();
+        Location look = cur.clone().setDirection(unit);
+        bot.setRotation(look.getYaw(), look.getPitch());
+
+        Block frontFoot = cur.clone().add(unit.clone().multiply(0.85)).getBlock();
+        Block frontAboveFoot = frontFoot.getRelative(0, 1, 0);
+        Block frontHead = frontFoot.getRelative(0, 2, 0);
+
         double vy = bot.getVelocity().getY();
-        if (dest.getY() - cur.getY() > 0.45 && bot.isOnGround()) {
-            vy = 0.42;
+        boolean obstacle1BlockHigh = !frontFoot.isPassable() && frontAboveFoot.isPassable() && frontHead.isPassable();
+        if ((obstacle1BlockHigh || dest.getY() - cur.getY() > 0.45) && bot.isOnGround()) {
+            vy = 0.45;
         }
-        bot.setVelocity(new Vector(dir.getX(), vy, dir.getZ()));
+
+        Vector horiz = unit.multiply(speed);
+        bot.setVelocity(new Vector(horiz.getX(), vy, horiz.getZ()));
     }
 
     private String pickUnusedNickname() {
@@ -1847,19 +1616,10 @@ public final class ChaosFakePlayersPlugin extends JavaPlugin implements CommandE
         return archetypes.values().iterator().next();
     }
 
-    private BotGoal pickInitialGoal(FakePlayerSession session) {
-        return switch (session.archetype.name) {
-            case "raider" -> raidingEnabled ? BotGoal.RAID_BASES : BotGoal.PVP_HUNT;
-            case "builder" -> woodcuttingEnabled ? BotGoal.CHOP_WOOD : BotGoal.BUILD_SHELTER;
-            case "explorer" -> netherEnabled ? BotGoal.GO_NETHER : BotGoal.MINE_ORES;
-            default -> miningEnabled ? BotGoal.MINE_ORES : BotGoal.CHOP_WOOD;
-        };
-    }
-
     private String pickRandom(String category) {
         List<String> pool = phrasePools.get(category);
         if (pool == null || pool.isEmpty()) {
-            return conversationComposer.composeGenericHumanLine();
+            return "погнали посмотрим что тут";
         }
         return pool.get(ThreadLocalRandom.current().nextInt(pool.size()));
     }
@@ -1867,13 +1627,27 @@ public final class ChaosFakePlayersPlugin extends JavaPlugin implements CommandE
     private String formatPhrase(String template, String playerName, String targetBotName) {
         if (template == null) return "";
         String out = template;
-        if (playerName != null) {
-            out = out.replace("{player}", playerName);
-        }
-        if (targetBotName != null) {
-            out = out.replace("{target_bot}", targetBotName).replace("{sender_bot}", targetBotName);
-        }
+        if (playerName != null) out = out.replace("{player}", playerName);
+        if (targetBotName != null) out = out.replace("{target_bot}", targetBotName).replace("{sender_bot}", targetBotName);
         return out;
+    }
+
+    private Location resolveTeleportDestination(CommandSender sender, String targetArg) {
+        if (targetArg != null && !targetArg.isBlank()) {
+            FakePlayerSession botDest = botsByNameLower.get(targetArg.toLowerCase(Locale.ROOT));
+            if (botDest != null) {
+                Entity e = Bukkit.getEntity(botDest.entityId);
+                if (e != null && e.isValid()) return e.getLocation().clone();
+            }
+            Player pDest = Bukkit.getPlayerExact(targetArg);
+            if (pDest != null && pDest.isOnline()) {
+                return pDest.getLocation().clone();
+            }
+        }
+        if (sender instanceof Player p) {
+            return p.getLocation().clone();
+        }
+        return null;
     }
 
     private static double clamp01(double v) {
@@ -1899,7 +1673,7 @@ public final class ChaosFakePlayersPlugin extends JavaPlugin implements CommandE
 
         if (args.length == 0) {
             sender.sendMessage(miniMessage.deserialize(msgPrefix
-                    + "<gray>Команды: <white>/fakeplayers <spawn|remove|clear|list|profile|goal|alliance|clan|trade|reload>"));
+                    + "<gray>Команды: <white>/" + label + " <spawn|remove|clear|list|profile|goal|alliance|trade|tp|reload>"));
             return true;
         }
 
@@ -1934,6 +1708,52 @@ public final class ChaosFakePlayersPlugin extends JavaPlugin implements CommandE
                     sender.sendMessage(miniMessage.deserialize(msgPrefix + "<green>Заспавнено фейк-игроков: <white>" + spawned));
                 }
             }
+            case "tp" -> {
+                if (args.length < 2) {
+                    sender.sendMessage(miniMessage.deserialize(msgPrefix
+                            + "<red>Использование: <white>/" + label + " tp <all|ник_бота> [до_кого_например_Infernus]"));
+                    return true;
+                }
+
+                String whoArg = args[1];
+                String destArg = args.length >= 3 ? args[2] : null;
+                Location destination = resolveTeleportDestination(sender, destArg);
+                if (destination == null) {
+                    sender.sendMessage(miniMessage.deserialize(msgPrefix + "<red>Не удалось определить точку телепортации."));
+                    return true;
+                }
+
+                if (whoArg.equalsIgnoreCase("all")) {
+                    int moved = 0;
+                    for (FakePlayerSession botSession : activeBots.values()) {
+                        Entity body = Bukkit.getEntity(botSession.entityId);
+                        if (body != null && body.isValid()) {
+                            botSession.waypointLoc = destination.clone();
+                            body.teleport(destination.clone().add(
+                                    ThreadLocalRandom.current().nextDouble(-1.5, 1.5),
+                                    0.1,
+                                    ThreadLocalRandom.current().nextDouble(-1.5, 1.5)
+                            ));
+                            moved++;
+                        }
+                    }
+                    sender.sendMessage(miniMessage.deserialize(msgPrefix
+                            + "<green>Телепортировано ботов: <white>" + moved));
+                } else {
+                    FakePlayerSession targetBot = botsByNameLower.get(whoArg.toLowerCase(Locale.ROOT));
+                    if (targetBot == null) {
+                        sender.sendMessage(miniMessage.deserialize(msgPrefix + "<red>Такого бота нет в сети."));
+                        return true;
+                    }
+                    Entity body = Bukkit.getEntity(targetBot.entityId);
+                    if (body != null && body.isValid()) {
+                        targetBot.waypointLoc = destination.clone();
+                        body.teleport(destination);
+                        sender.sendMessage(miniMessage.deserialize(msgPrefix
+                                + "<green>Телепортирован <white>" + targetBot.nickname));
+                    }
+                }
+            }
             case "remove" -> {
                 if (args.length < 2) {
                     sender.sendMessage(miniMessage.deserialize(msgPrefix + "<red>Укажите ник игрока."));
@@ -1961,9 +1781,7 @@ public final class ChaosFakePlayersPlugin extends JavaPlugin implements CommandE
                 }
                 String listStr = activeBots.values().stream()
                         .sorted(Comparator.comparing(s -> s.nickname.toLowerCase(Locale.ROOT)))
-                        .map(s -> "<white>" + s.nickname
-                                + " <dark_gray>(<red>" + (s.clan != null ? s.clan.displayName : "Без клана")
-                                + "<gray>/<yellow>" + s.archetype.name + "<dark_gray>)")
+                        .map(s -> "<white>" + s.nickname + " <gray>(<yellow>" + s.archetype.name + "<gray>)")
                         .collect(Collectors.joining("<gray>, "));
                 sender.sendMessage(miniMessage.deserialize(msgPrefix + "<green>Онлайн ботов (<white>" + activeBots.size() + "<green>): " + listStr));
             }
@@ -1978,35 +1796,15 @@ public final class ChaosFakePlayersPlugin extends JavaPlugin implements CommandE
                     return true;
                 }
                 sender.sendMessage(miniMessage.deserialize(msgPrefix + "<aqua>" + s.nickname
-                        + " <gray>| Клан: <red>" + (s.clan != null ? s.clan.displayName : "Нет")
-                        + " <gray>| Архетип: <yellow>" + s.archetype.name
+                        + " <gray>| Мысль: <white>" + s.lastThought
                         + " <gray>| Цель: <green>" + s.currentGoal.name()
-                        + " <gray>| Руд: <white>" + s.oresMined
-                        + " <gray>| Дерева: <white>" + s.logsChopped
-                        + " <gray>| Рейдов: <white>" + s.raidsCompleted
-                        + " <gray>| Убийств: <white>" + s.killsCount));
-            }
-            case "clan" -> {
-                if (args.length < 3) {
-                    sender.sendMessage(miniMessage.deserialize(msgPrefix + "<red>Использование: /fakeplayers clan <ник_бота> <Мафия|Синдикат|Стражи Леса|Недрачи|Вольные>"));
-                    return true;
-                }
-                FakePlayerSession s = botsByNameLower.get(args[1].toLowerCase(Locale.ROOT));
-                if (s == null) {
-                    sender.sendMessage(miniMessage.deserialize(msgPrefix + "<red>Бот не найден."));
-                    return true;
-                }
-                ClanDefinition clan = findClanByName(args[2]);
-                if (clan == null) {
-                    sender.sendMessage(miniMessage.deserialize(msgPrefix + "<red>Неизвестный клан."));
-                    return true;
-                }
-                assignBotToClan(s, clan, true);
-                sender.sendMessage(miniMessage.deserialize(msgPrefix + "<green>" + s.nickname + " вступил в клан <red>" + clan.displayName));
+                        + " <gray>| Дерева: <white>" + s.logs
+                        + " <gray>| Железа: <white>" + s.ironIngots
+                        + " <gray>| Алмазов: <white>" + s.diamonds));
             }
             case "goal" -> {
                 if (args.length < 3) {
-                    sender.sendMessage(miniMessage.deserialize(msgPrefix + "<red>Использование: /fakeplayers goal <ник|all> <цель>"));
+                    sender.sendMessage(miniMessage.deserialize(msgPrefix + "<red>Использование: /" + label + " goal <ник|all> <цель>"));
                     return true;
                 }
                 BotGoal goal;
@@ -2031,7 +1829,7 @@ public final class ChaosFakePlayersPlugin extends JavaPlugin implements CommandE
             }
             case "alliance" -> {
                 if (args.length < 3) {
-                    sender.sendMessage(miniMessage.deserialize(msgPrefix + "<red>Использование: /fakeplayers alliance <ник_бота> <игрок_или_бот>"));
+                    sender.sendMessage(miniMessage.deserialize(msgPrefix + "<red>Использование: /" + label + " alliance <ник_бота> <игрок>"));
                     return true;
                 }
                 FakePlayerSession s = botsByNameLower.get(args[1].toLowerCase(Locale.ROOT));
@@ -2060,12 +1858,11 @@ public final class ChaosFakePlayersPlugin extends JavaPlugin implements CommandE
                 saveAllProfiles();
                 loadAllConfig();
                 loadSavedProfiles();
-                formInitialClans();
                 startTasks();
                 sender.sendMessage(miniMessage.deserialize(msgPrefix + msgReloaded));
             }
             default -> sender.sendMessage(miniMessage.deserialize(msgPrefix
-                    + "<gray>Команды: <white>/fakeplayers <spawn|remove|clear|list|profile|goal|alliance|clan|trade|reload>"));
+                    + "<gray>Команды: <white>/" + label + " <spawn|remove|clear|list|profile|goal|alliance|trade|tp|reload>"));
         }
         return true;
     }
@@ -2075,17 +1872,30 @@ public final class ChaosFakePlayersPlugin extends JavaPlugin implements CommandE
                                       @NotNull String alias, @NotNull String[] args) {
         if (!sender.hasPermission("chaosfakeplayers.admin")) return Collections.emptyList();
         if (args.length == 1) {
-            return List.of("spawn", "remove", "clear", "list", "profile", "goal", "alliance", "clan", "trade", "reload").stream()
+            return List.of("spawn", "remove", "clear", "list", "profile", "goal", "alliance", "trade", "tp", "reload").stream()
                     .filter(s -> s.startsWith(args[0].toLowerCase(Locale.ROOT)))
                     .toList();
         }
         if (args.length == 2 && (args[0].equalsIgnoreCase("remove") || args[0].equalsIgnoreCase("profile")
-                || args[0].equalsIgnoreCase("goal") || args[0].equalsIgnoreCase("alliance") || args[0].equalsIgnoreCase("clan"))) {
+                || args[0].equalsIgnoreCase("goal") || args[0].equalsIgnoreCase("alliance") || args[0].equalsIgnoreCase("tp"))) {
             List<String> options = new ArrayList<>();
-            if (args[0].equalsIgnoreCase("goal")) options.add("all");
+            if (args[0].equalsIgnoreCase("goal") || args[0].equalsIgnoreCase("tp")) {
+                options.add("all");
+            }
             activeBots.values().forEach(b -> options.add(b.nickname));
+            Bukkit.getOnlinePlayers().forEach(p -> options.add(p.getName()));
             return options.stream()
+                    .distinct()
                     .filter(n -> n.toLowerCase(Locale.ROOT).startsWith(args[1].toLowerCase(Locale.ROOT)))
+                    .toList();
+        }
+        if (args.length == 3 && args[0].equalsIgnoreCase("tp")) {
+            List<String> targets = new ArrayList<>();
+            activeBots.values().forEach(b -> targets.add(b.nickname));
+            Bukkit.getOnlinePlayers().forEach(p -> targets.add(p.getName()));
+            return targets.stream()
+                    .distinct()
+                    .filter(n -> n.toLowerCase(Locale.ROOT).startsWith(args[2].toLowerCase(Locale.ROOT)))
                     .toList();
         }
         if (args.length == 3 && args[0].equalsIgnoreCase("goal")) {
@@ -2094,366 +1904,213 @@ public final class ChaosFakePlayersPlugin extends JavaPlugin implements CommandE
                     .filter(n -> n.toLowerCase(Locale.ROOT).startsWith(args[2].toLowerCase(Locale.ROOT)))
                     .toList();
         }
-        if (args.length == 3 && args[0].equalsIgnoreCase("clan")) {
-            return CLAN_POOL.stream()
-                    .map(c -> c.key)
-                    .filter(k -> k.startsWith(args[2].toLowerCase(Locale.ROOT)))
-                    .toList();
-        }
         return Collections.emptyList();
     }
 
     /**
-     * Пошукова система слів за темами, коренями та смисловими групами.
+     * Оптимізований Tab-менеджер: кешує методи рефлексії один раз і коректно відправляє пакети.
      */
-    private static final class WordSearchEngine {
-        private final Map<String, Set<String>> topicWords = new HashMap<>();
-        private final Set<String> allWords = new LinkedHashSet<>();
+    private static final class TabSyncManager {
+        private boolean initialized = false;
+        private boolean available = false;
+        private Method getHandleMethod;
+        private Field connectionField;
+        private Method sendPacketMethod;
+        private Constructor<?> profileCtor;
+        private Constructor<?> addPacketCtor;
+        private Constructor<?> removePacketCtor;
+        private EnumSet<?> addActionSet;
+        private Enum<?> survivalGameType;
+        private Method fromStringOrNullMethod;
+        private Constructor<?> entry8Ctor;
+        private Constructor<?> entry7Ctor;
 
-        WordSearchEngine() {
-            seedDefaultWords();
+        void invalidateCache() {
+            initialized = false;
+            available = false;
         }
 
-        private void seedDefaultWords() {
-            addTopicWords("everyday",
-                    "слушай", "прикинь", "кстати", "реально", "вообще", "честно", "нормально", "жиза",
-                    "погнали", "секунду", "погоди", "ладно", "чёт", "походу", "в смысле", "окей",
-                    "вечер", "день", "утро", "настроение", "сила", "тема", "движ", "дело", "мысль");
-            addTopicWords("minecraft",
-                    "шахта", "пещера", "лава", "факел", "факелы", "сундук", "сундуки", "печь", "верстак",
-                    "алмаз", "алмазы", "железо", "золото", "уголь", "редстоун", "обсидиан", "портал",
-                    "ад", "незер", "ифрит", "энд", "дракон", "перлы", "щит", "меч", "кирка", "топор",
-                    "броня", "доски", "бревна", "саженцы", "еда", "мясо", "яблоки", "рейд", "база", "хата",
-                    "крипер", "скелет", "зомби", "спавн", "лут", "трейд", "клан", "союз");
-            addTopicWords("action",
-                    "копаю", "рублю", "строю", "ищу", "проверяю", "несу", "крафчу", "отбиваюсь",
-                    "залетаю", "собираю", "плавлю", "готовлюсь", "бегу", "держусь", "выживаю");
-            addTopicWords("mood",
-                    "бодро", "спокойно", "напряжённо", "весело", "жёстко", "уверенно", "осторожно", "азартно");
+        private void ensureInit() {
+            if (initialized) return;
+            initialized = true;
+            try {
+                String version = Bukkit.getServer().getClass().getPackage().getName().split("\\.")[3];
+                Class<?> craftPlayerClass = Class.forName("org.bukkit.craftbukkit." + version + ".entity.CraftPlayer");
+                getHandleMethod = craftPlayerClass.getMethod("getHandle");
+
+                Class<?> updatePacketClass = Class.forName("net.minecraft.network.protocol.game.ClientboundPlayerInfoUpdatePacket");
+                @SuppressWarnings("unchecked")
+                Class<Enum> actionEnumClass = (Class<Enum>) Class.forName("net.minecraft.network.protocol.game.ClientboundPlayerInfoUpdatePacket$Action");
+                Class<?> entryClass = Class.forName("net.minecraft.network.protocol.game.ClientboundPlayerInfoUpdatePacket$Entry");
+                Class<?> gameProfileClass = Class.forName("com.mojang.authlib.GameProfile");
+                @SuppressWarnings("unchecked")
+                Class<Enum> gameTypeClass = (Class<Enum>) Class.forName("net.minecraft.world.level.GameType");
+                Class<?> craftChatMessageClass = Class.forName("org.bukkit.craftbukkit." + version + ".util.CraftChatMessage");
+                Class<?> removePacketClass = Class.forName("net.minecraft.network.protocol.game.ClientboundPlayerInfoRemovePacket");
+
+                profileCtor = gameProfileClass.getConstructor(UUID.class, String.class);
+                addActionSet = EnumSet.of(Enum.valueOf(actionEnumClass, "ADD_PLAYER"));
+                survivalGameType = Enum.valueOf(gameTypeClass, "SURVIVAL");
+                fromStringOrNullMethod = craftChatMessageClass.getMethod("fromStringOrNull", String.class);
+                addPacketCtor = updatePacketClass.getConstructor(EnumSet.class, List.class);
+                removePacketCtor = removePacketClass.getConstructor(List.class);
+
+                for (Constructor<?> ctor : entryClass.getDeclaredConstructors()) {
+                    Class<?>[] p = ctor.getParameterTypes();
+                    if (p.length == 8) {
+                        ctor.setAccessible(true);
+                        entry8Ctor = ctor;
+                    } else if (p.length == 7) {
+                        ctor.setAccessible(true);
+                        entry7Ctor = ctor;
+                    }
+                }
+                available = (entry8Ctor != null || entry7Ctor != null);
+            } catch (Throwable ignored) {
+                available = false;
+            }
         }
 
-        void indexPhrasePools(Map<String, List<String>> pools) {
-            if (pools == null) return;
-            for (List<String> lines : pools.values()) {
-                for (String line : lines) {
-                    for (String token : WORD_SPLIT_PATTERN.split(line.toLowerCase(Locale.ROOT))) {
-                        if (token.length() >= 2) {
-                            allWords.add(token);
-                        }
+        void syncSessionForAll(FakePlayerSession session, boolean add) {
+            ensureInit();
+            if (!available) return;
+            for (Player viewer : Bukkit.getOnlinePlayers()) {
+                sendToViewer(viewer, session, add);
+            }
+        }
+
+        void sendToViewer(Player viewer, FakePlayerSession session, boolean add) {
+            ensureInit();
+            if (!available || viewer == null || !viewer.isOnline()) return;
+            try {
+                Object handle = getHandleMethod.invoke(viewer);
+                if (connectionField == null) {
+                    connectionField = findField(handle.getClass(), "connection", "playerConnection", "c");
+                    if (connectionField != null) connectionField.setAccessible(true);
+                }
+                if (connectionField == null) return;
+                Object conn = connectionField.get(handle);
+                if (conn == null) return;
+
+                if (sendPacketMethod == null) {
+                    sendPacketMethod = findMethod(conn.getClass(), "send", "sendPacket", "a",
+                            Class.forName("net.minecraft.network.protocol.Packet"));
+                }
+                if (sendPacketMethod == null) return;
+
+                Object packet;
+                if (add) {
+                    Object profile = profileCtor.newInstance(session.sessionId, session.nickname);
+                    Object displayName = fromStringOrNullMethod.invoke(null, session.nickname);
+                    Object entry = (entry8Ctor != null)
+                            ? entry8Ctor.newInstance(session.sessionId, profile, true, 25, survivalGameType, displayName, true, 0)
+                            : entry7Ctor.newInstance(session.sessionId, profile, true, 25, survivalGameType, displayName, 0);
+                    packet = addPacketCtor.newInstance(addActionSet, List.of(entry));
+                } else {
+                    packet = removePacketCtor.newInstance(List.of(session.sessionId));
+                }
+                sendPacketMethod.invoke(conn, packet);
+            } catch (Throwable ignored) {
+            }
+        }
+
+        private static Field findField(Class<?> clazz, String... names) {
+            for (String name : names) {
+                try {
+                    return clazz.getField(name);
+                } catch (NoSuchFieldException ignored) {
+                    try {
+                        return clazz.getDeclaredField(name);
+                    } catch (NoSuchFieldException ignored2) {
                     }
                 }
             }
+            return null;
         }
 
-        private void addTopicWords(String topic, String... words) {
-            Set<String> set = topicWords.computeIfAbsent(topic, k -> new LinkedHashSet<>());
-            for (String w : words) {
-                String clean = w.toLowerCase(Locale.ROOT).trim();
-                if (!clean.isEmpty()) {
-                    set.add(clean);
-                    allWords.add(clean);
+        private static Method findMethod(Class<?> clazz, String name1, String name2, String name3, Class<?> paramType) {
+            for (String n : new String[]{name1, name2, name3}) {
+                try {
+                    return clazz.getMethod(n, paramType);
+                } catch (NoSuchMethodException ignored) {
                 }
             }
-        }
-
-        List<String> searchWords(String query, String topicFallback, int limit) {
-            String q = query != null ? query.toLowerCase(Locale.ROOT).trim() : "";
-            List<String> matched = new ArrayList<>();
-
-            if (!q.isEmpty()) {
-                for (String w : allWords) {
-                    if (w.contains(q) || q.contains(w)) {
-                        matched.add(w);
-                        if (matched.size() >= limit) return matched;
-                    }
-                }
-            }
-
-            Set<String> pool = topicWords.getOrDefault(topicFallback, topicWords.get("everyday"));
-            if (pool != null && !pool.isEmpty()) {
-                List<String> list = new ArrayList<>(pool);
-                Collections.shuffle(list);
-                for (String w : list) {
-                    if (!matched.contains(w)) {
-                        matched.add(w);
-                        if (matched.size() >= limit) break;
-                    }
-                }
-            }
-            return matched;
-        }
-
-        String pickWord(String topic, String queryHint) {
-            List<String> found = searchWords(queryHint, topic, 6);
-            if (found.isEmpty()) return "тема";
-            return found.get(ThreadLocalRandom.current().nextInt(found.size()));
+            return null;
         }
     }
 
     /**
-     * Формує природні, живі повідомлення, підбираючи слова як людина в чаті.
+     * Швидкий словник та людська мовна логіка без "ШІ-канцеляриту".
      */
-    private static final class ConversationComposer {
-        private final WordSearchEngine searchEngine;
-        private final DictionaryEngine dictionary;
+    private static final class FastDictionary {
+        private final Map<MessageIntent, Set<String>> intentKeywords = new EnumMap<>(MessageIntent.class);
+        private final Map<String, Set<String>> topicKeywords = new HashMap<>();
+        private final Set<String> knownWords = new HashSet<>();
+        private final Map<String, List<String>> phrasePools;
 
-        ConversationComposer(WordSearchEngine searchEngine, DictionaryEngine dictionary) {
-            this.searchEngine = searchEngine;
-            this.dictionary = dictionary;
-        }
-
-        String composeGreeting(FakePlayerSession bot) {
-            String w1 = searchEngine.pickWord("everyday", null);
-            String w2 = searchEngine.pickWord("minecraft", goalTopic(bot.currentGoal));
-            List<String> templates = List.of(
-                    "всем " + w1 + ", я в сети, сейчас " + w2 + " гляну",
-                    "ку народ, " + w1 + " зашёл, погнали по выживанию",
-                    "привет всем, кто живой? я пока по " + w2 + " двину",
-                    "здарова, " + w1 + " тут, есть чем заняться"
-            );
-            return templates.get(ThreadLocalRandom.current().nextInt(templates.size()));
-        }
-
-        String composePlayerJoinReaction(FakePlayerSession bot, String playerName) {
-            String w = searchEngine.pickWord("everyday", null);
-            List<String> templates = List.of(
-                    playerName + ", ку! как " + w + " на сервере?",
-                    "привет " + playerName + ", вовремя зашёл",
-                    playerName + ", здарова, мы тут как раз по делу"
-            );
-            return templates.get(ThreadLocalRandom.current().nextInt(templates.size()));
-        }
-
-        String composeClanJoin(FakePlayerSession bot, ClanDefinition clan) {
-            List<String> templates = List.of(
-                    "решил вступить в клан " + clan.displayName + ", теперь держимся вместе",
-                    "я теперь с кланом " + clan.displayName + " — кто с нами, пишите",
-                    "оформил тему за клан " + clan.displayName + ", погнали развиваться"
-            );
-            return templates.get(ThreadLocalRandom.current().nextInt(templates.size()));
-        }
-
-        String composeSpontaneousLine(FakePlayerSession bot, String onlinePlayerName) {
-            String topic = goalTopic(bot.currentGoal);
-            String mcWord = searchEngine.pickWord("minecraft", topic);
-            String actWord = searchEngine.pickWord("action", null);
-            String moodWord = searchEngine.pickWord("mood", null);
-            String clanPart = bot.clan != null ? " (клан " + bot.clan.displayName + ")" : "";
-
-            List<String> lines = new ArrayList<>(List.of(
-                    "слушайте, я сейчас " + actWord + " и смотрю " + mcWord + ", идёт " + moodWord,
-                    "чёт " + mcWord + " сегодня прям цепляет, продолжаю " + actWord + clanPart,
-                    "реально полезно иногда просто пойти и спокойно поделать " + mcWord,
-                    "походу надо ещё ресов подкопить, а то " + mcWord + " лишним не бывает"
-            ));
-
-            if (onlinePlayerName != null) {
-                lines.add(onlinePlayerName + ", как у тебя дела с " + mcWord + "?");
-                lines.add(onlinePlayerName + ", ты сейчас на базе или бегаешь по миру?");
-            }
-
-            return lines.get(ThreadLocalRandom.current().nextInt(lines.size()));
-        }
-
-        String composeNearbyPlayerLine(FakePlayerSession bot, String playerName) {
-            String w = searchEngine.pickWord("minecraft", goalTopic(bot.currentGoal));
-            List<String> lines = List.of(
-                    "о, " + playerName + ", рядом пробегаешь? я тут " + w + " занимаюсь",
-                    playerName + ", не шуми, я тут рядом присматриваю за " + w
-            );
-            return lines.get(ThreadLocalRandom.current().nextInt(lines.size()));
-        }
-
-        String composeAmbushLine(FakePlayerSession bot, String targetName) {
-            String clanPrefix = bot.clan != null ? "[" + bot.clan.displayName + "] " : "";
-            List<String> lines = List.of(
-                    clanPrefix + targetName + ", стой, сейчас посмотрим у кого ресы крепче",
-                    clanPrefix + "о, " + targetName + ", попался — придётся побиться",
-                    clanPrefix + targetName + ", без обид, но мне нужны ресурсы"
-            );
-            return lines.get(ThreadLocalRandom.current().nextInt(lines.size()));
-        }
-
-        String composeBotToBotOpening(FakePlayerSession speaker, FakePlayerSession target, boolean sameClan) {
-            String mcWord = searchEngine.pickWord("minecraft", goalTopic(speaker.currentGoal));
-            String evWord = searchEngine.pickWord("everyday", null);
-
-            if (sameClan && speaker.clan != null) {
-                List<String> clanLines = List.of(
-                        target.nickname + ", мы же из клана " + speaker.clan.displayName + " — пойдём вместе на " + mcWord + "?",
-                        target.nickname + ", как там наш клан " + speaker.clan.displayName + "? есть " + mcWord + "?",
-                        target.nickname + ", прикрой если что, я сейчас по " + mcWord + " работаю"
-                );
-                return clanLines.get(ThreadLocalRandom.current().nextInt(clanLines.size()));
-            }
-
-            List<String> otherLines = List.of(
-                    target.nickname + ", " + evWord + ", ты сейчас где — в шахте или на поверхности?",
-                    target.nickname + ", здарова, сколько уже накопал по теме " + mcWord + "?",
-                    target.nickname + ", слушай, не хочешь махнуться ресурсами или в союз?"
-            );
-            return otherLines.get(ThreadLocalRandom.current().nextInt(otherLines.size()));
-        }
-
-        String composeBotToBotReply(FakePlayerSession replier, FakePlayerSession sender, boolean sameClan) {
-            String mcWord = searchEngine.pickWord("minecraft", goalTopic(replier.currentGoal));
-            String moodWord = searchEngine.pickWord("mood", null);
-
-            if (sameClan && replier.clan != null) {
-                List<String> clanReplies = List.of(
-                        sender.nickname + ", полностью согласен, за клан " + replier.clan.displayName + " стоим горой",
-                        sender.nickname + ", я в теме, сейчас доделаю " + mcWord + " и подтянусь",
-                        sender.nickname + ", всё чётко, держим связь"
-                );
-                return clanReplies.get(ThreadLocalRandom.current().nextInt(clanReplies.size()));
-            }
-
-            List<String> normalReplies = List.of(
-                    sender.nickname + ", да пока " + moodWord + ", занимаюсь тут вопросом " + mcWord,
-                    sender.nickname + ", хз, посмотрим по ситуации, пока сам собираю ресы",
-                    sender.nickname + ", привет, я на связи, но глаз в оба — вокруг всякие бегают"
-            );
-            return normalReplies.get(ThreadLocalRandom.current().nextInt(normalReplies.size()));
-        }
-
-        String composeReply(FakePlayerSession bot, MessageContext ctx) {
-            String topic = ctx.topic != null ? ctx.topic : goalTopic(bot.currentGoal);
-            String foundWord = searchEngine.pickWord("minecraft", topic);
-            String moodWord = searchEngine.pickWord("mood", null);
-
-            String base = switch (ctx.intent) {
-                case GREETING -> composeGreeting(bot);
-                case CLAN -> {
-                    String clanName = bot.clan != null ? bot.clan.displayName : "Вольные";
-                    yield ctx.senderName + ", я в клане " + clanName + " — держим свой темп и ресы";
-                }
-                case ALLIANCE -> ctx.senderName + ", давай посмотрим, как пойдёт, я за нормальную командную игру";
-                case TRADE -> ctx.senderName + ", если есть годный лут или ресы, можем обсудить обмен";
-                case RAID_OR_PVP -> ctx.senderName + ", а ты уверен что готов? я так просто не сдаюсь";
-                case QUESTION -> dictionary.buildMechanicAnswer(topic, ctx.senderName);
-                case MINING -> ctx.senderName + ", шахта и " + foundWord + " — тема рабочая, главное факелов побольше";
-                case WOODCUTTING -> ctx.senderName + ", дерево и доски всегда нужны, особенно на старте и для базы";
-                case BUILDING -> ctx.senderName + ", строить укрытие и базу — дело нужное, меньше шансов отлететь";
-                case NETHER, END -> ctx.senderName + ", туда лучше идти подготовленным, там всё идёт " + moodWord;
-                case FAREWELL -> ctx.senderName + ", до связи, ещё увидимся в сети";
-                case GENERAL_CHAT -> ctx.senderName + ", да, " + foundWord + " сейчас актуально, посмотрим что дальше";
-                case UNKNOWN -> composeThoughtfulReply(bot, ctx.senderName, ctx.rawText);
-            };
-            return base.replace("{player}", ctx.senderName);
-        }
-
-        String composeThoughtfulReply(FakePlayerSession bot, String senderName, String rawMessage) {
-            List<String> matched = searchEngine.searchWords(rawMessage, "everyday", 2);
-            String hint = matched.isEmpty() ? "мысль" : matched.get(0);
-            List<String> options = List.of(
-                    senderName + ", хм... дай подумать над словом \"" + hint + "\", уточни что ты имеешь в виду?",
-                    senderName + ", секунду, перевариваю фразу — скажи проще, о чём речь?",
-                    senderName + ", чёт я задумался... ты про выживание, кланы или шахту?"
-            );
-            return options.get(ThreadLocalRandom.current().nextInt(options.size()));
-        }
-
-        String composeTopicLine(FakePlayerSession bot, String category, String targetName) {
-            String w = searchEngine.pickWord("minecraft", goalTopic(bot.currentGoal));
-            String line = switch (category) {
-                case "raiding" -> "присмотрел тут базу и " + w + ", посмотрим что там лежит";
-                case "reactions-on-hurt" -> "ой, больно! надо отойти и подлечиться";
-                case "reactions-on-kill" -> targetName != null
-                        ? targetName + " отлетел, лут лишним не будет"
-                        : "минус цель, идём дальше";
-                default -> "продолжаю дело, " + w + " сам себя не добудет";
-            };
-            return line;
-        }
-
-        String composeGenericHumanLine() {
-            String w1 = searchEngine.pickWord("everyday", null);
-            String w2 = searchEngine.pickWord("minecraft", "minecraft");
-            return "слушай, " + w1 + ", пойдём глянем " + w2;
-        }
-
-        private String goalTopic(BotGoal goal) {
-            if (goal == null) return "minecraft";
-            return switch (goal) {
-                case MINE_ORES -> "mining";
-                case CHOP_WOOD -> "wood";
-                case BUILD_SHELTER -> "building";
-                case GO_NETHER -> "nether";
-                case GO_END -> "end";
-                case RAID_BASES, PVP_HUNT -> "raiding";
-                default -> "minecraft";
-            };
-        }
-    }
-
-    private static final class DictionaryEngine {
-        private final Set<String> greetingWords = new HashSet<>(List.of(
-                "привет", "прив", "ку", "куку", "здарова", "здорово", "хай", "йо",
-                "салют", "добрый", "утро", "вечер", "день", "приветы"
-        ));
-        private final Set<String> clanWords = new HashSet<>(List.of(
-                "клан", "кланы", "мафия", "синдикат", "группировка", "банда", "орден", "гильдия"
-        ));
-        private final Set<String> allianceWords = new HashSet<>(List.of(
-                "союз", "союзники", "тима", "тимиться", "вместе", "команда", "пати", "погнали", "пойдём", "пойдем"
-        ));
-        private final Set<String> tradeWords = new HashSet<>(List.of(
-                "трейд", "торг", "торговать", "обмен", "обменяем", "обменяться", "куплю", "продам", "дам", "кидай"
-        ));
-        private final Set<String> raidOrPvpWords = new HashSet<>(List.of(
-                "рейд", "рейдить", "пвп", "pvp", "атака", "нападай", "убью", "убить", "дуэль", "замес", "хата", "база"
-        ));
-        private final Set<String> miningWords = new HashSet<>(List.of(
-                "шахта", "шахту", "копать", "копаю", "руда", "руды", "алмаз", "алмазы", "железо", "золото", "пещера", "лава"
-        ));
-        private final Set<String> woodWords = new HashSet<>(List.of(
-                "лес", "дерево", "деревья", "рубить", "доски", "брёвна", "бревна", "саженцы", "топор"
-        ));
-        private final Set<String> buildWords = new HashSet<>(List.of(
-                "строй", "строить", "строю", "дом", "домик", "постройка", "базу", "печь", "печки", "сундук", "сундуки", "факел", "факелы"
-        ));
-        private final Set<String> netherWords = new HashSet<>(List.of(
-                "ад", "аду", "незер", "ифрит", "ифриты", "гаст", "кварц", "бастион", "крепость"
-        ));
-        private final Set<String> endWords = new HashSet<>(List.of(
-                "энд", "энде", "дракон", "перлы", "жемчуг", "элитры"
-        ));
-        private final Set<String> farewellWords = new HashSet<>(List.of(
-                "пока", "бай", "офф", "выхожу", "спать", "до встречи", "гг"
-        ));
-        private final Set<String> knownVocabulary = new HashSet<>();
-
-        DictionaryEngine(Map<String, List<String>> phrasePools) {
+        FastDictionary(Map<String, List<String>> phrasePools) {
+            this.phrasePools = phrasePools;
+            seedKeywords();
             rebuild(phrasePools);
         }
 
-        void rebuild(Map<String, List<String>> phrasePools) {
-            knownVocabulary.clear();
-            knownVocabulary.addAll(greetingWords);
-            knownVocabulary.addAll(clanWords);
-            knownVocabulary.addAll(allianceWords);
-            knownVocabulary.addAll(tradeWords);
-            knownVocabulary.addAll(raidOrPvpWords);
-            knownVocabulary.addAll(miningWords);
-            knownVocabulary.addAll(woodWords);
-            knownVocabulary.addAll(buildWords);
-            knownVocabulary.addAll(netherWords);
-            knownVocabulary.addAll(endWords);
-            knownVocabulary.addAll(farewellWords);
-            knownVocabulary.addAll(List.of(
-                    "как", "что", "где", "когда", "почему", "зачем", "кто", "сколько",
-                    "подскажи", "подскажите", "помоги", "помогите", "можешь", "можно", "есть", "нет",
-                    "крипер", "криперы", "приват", "опыт", "смерть", "вещи", "вайп", "рестарт", "жители", "фермы", "зелья",
-                    "броня", "меч", "кирка", "еда", "мясо", "яблоки", "портал", "сурвайвал", "выживание", "сервер"
+        private void seedKeywords() {
+            intentKeywords.put(MessageIntent.GREETING, Set.of(
+                    "привет", "прив", "ку", "куку", "здарова", "здорово", "хай", "йо", "салют", "приветы"
+            ));
+            intentKeywords.put(MessageIntent.ALLIANCE, Set.of(
+                    "союз", "союзники", "тима", "тимиться", "вместе", "команда", "пати", "погнали", "пойдём", "пойдем"
+            ));
+            intentKeywords.put(MessageIntent.TRADE, Set.of(
+                    "трейд", "торг", "торговать", "обмен", "обменяем", "обменяться", "куплю", "продам", "дам", "кидай"
+            ));
+            intentKeywords.put(MessageIntent.RAID_OR_PVP, Set.of(
+                    "рейд", "рейдить", "пвп", "pvp", "атака", "нападай", "убью", "убить", "дуэль", "замес", "хата", "база"
+            ));
+            intentKeywords.put(MessageIntent.MINING, Set.of(
+                    "шахта", "шахту", "копать", "копаю", "руда", "руды", "алмаз", "алмазы", "железо", "золото", "пещера", "лава"
+            ));
+            intentKeywords.put(MessageIntent.WOODCUTTING, Set.of(
+                    "лес", "дерево", "деревья", "рубить", "доски", "брёвна", "бревна", "саженцы", "топор"
+            ));
+            intentKeywords.put(MessageIntent.BUILDING, Set.of(
+                    "строй", "строить", "строю", "дом", "домик", "постройка", "базу", "печь", "печки", "сундук", "сундуки", "факел", "факелы", "ферма", "ферму"
+            ));
+            intentKeywords.put(MessageIntent.NETHER, Set.of(
+                    "ад", "аду", "незер", "ифрит", "ифриты", "гаст", "кварц", "бастион", "крепость"
+            ));
+            intentKeywords.put(MessageIntent.END, Set.of(
+                    "энд", "энде", "дракон", "перлы", "жемчуг", "элитры"
+            ));
+            intentKeywords.put(MessageIntent.FAREWELL, Set.of(
+                    "пока", "бай", "офф", "выхожу", "спать", "гг"
             ));
 
-            if (phrasePools != null) {
-                for (List<String> list : phrasePools.values()) {
-                    for (String line : list) {
-                        for (String token : WORD_SPLIT_PATTERN.split(line.toLowerCase(Locale.ROOT))) {
-                            if (token.length() >= 2) {
-                                knownVocabulary.add(token);
-                            }
+            topicKeywords.put("creeper", Set.of("крипер", "криперы"));
+            topicKeywords.put("privates", Set.of("приват", "территория", "грифер"));
+            topicKeywords.put("xp", Set.of("опыт", "xp", "уровень"));
+            topicKeywords.put("death", Set.of("смерть", "вещи", "выпадают"));
+            topicKeywords.put("nether", intentKeywords.get(MessageIntent.NETHER));
+            topicKeywords.put("end", intentKeywords.get(MessageIntent.END));
+            topicKeywords.put("mining", intentKeywords.get(MessageIntent.MINING));
+            topicKeywords.put("wood", intentKeywords.get(MessageIntent.WOODCUTTING));
+            topicKeywords.put("building", intentKeywords.get(MessageIntent.BUILDING));
+        }
+
+        void rebuild(Map<String, List<String>> pools) {
+            knownWords.clear();
+            for (Set<String> set : intentKeywords.values()) knownWords.addAll(set);
+            for (Set<String> set : topicKeywords.values()) knownWords.addAll(set);
+            knownWords.addAll(List.of(
+                    "как", "что", "где", "когда", "почему", "зачем", "кто", "сколько",
+                    "подскажи", "подскажите", "помоги", "помогите", "можешь", "можно", "есть", "нет",
+                    "броня", "меч", "кирка", "еда", "мясо", "яблоки", "портал", "выживание", "сервер", "хз", "го"
+            ));
+            if (pools != null) {
+                for (List<String> lines : pools.values()) {
+                    for (String line : lines) {
+                        for (String token : SPLIT_PATTERN.split(line.toLowerCase(Locale.ROOT))) {
+                            if (token.length() >= 2) knownWords.add(token);
                         }
                     }
                 }
@@ -2461,142 +2118,195 @@ public final class ChaosFakePlayersPlugin extends JavaPlugin implements CommandE
         }
 
         MessageIntent detectIntent(String lower, Set<String> tokens) {
-            if (containsAny(tokens, farewellWords)) return MessageIntent.FAREWELL;
-            if (containsAny(tokens, clanWords)) return MessageIntent.CLAN;
-            if (containsAny(tokens, allianceWords) || lower.contains("с нами")) return MessageIntent.ALLIANCE;
-            if (containsAny(tokens, tradeWords)) return MessageIntent.TRADE;
-            if (containsAny(tokens, raidOrPvpWords)) return MessageIntent.RAID_OR_PVP;
-            if (lower.contains("?") || containsAny(tokens, Set.of("как", "что", "где", "когда", "почему", "зачем", "подскажи", "подскажите", "можно"))) {
+            if (matchesAny(tokens, MessageIntent.FAREWELL)) return MessageIntent.FAREWELL;
+            if (matchesAny(tokens, MessageIntent.ALLIANCE) || lower.contains("с нами")) return MessageIntent.ALLIANCE;
+            if (matchesAny(tokens, MessageIntent.TRADE)) return MessageIntent.TRADE;
+            if (matchesAny(tokens, MessageIntent.RAID_OR_PVP)) return MessageIntent.RAID_OR_PVP;
+            if (lower.contains("?") || containsSet(tokens, Set.of("как", "что", "где", "когда", "почему", "зачем", "подскажи", "подскажите", "можно"))) {
                 return MessageIntent.QUESTION;
             }
-            if (containsAny(tokens, greetingWords)) return MessageIntent.GREETING;
-            if (containsAny(tokens, miningWords)) return MessageIntent.MINING;
-            if (containsAny(tokens, woodWords)) return MessageIntent.WOODCUTTING;
-            if (containsAny(tokens, buildWords)) return MessageIntent.BUILDING;
-            if (containsAny(tokens, netherWords)) return MessageIntent.NETHER;
-            if (containsAny(tokens, endWords)) return MessageIntent.END;
+            if (matchesAny(tokens, MessageIntent.GREETING)) return MessageIntent.GREETING;
+            if (matchesAny(tokens, MessageIntent.MINING)) return MessageIntent.MINING;
+            if (matchesAny(tokens, MessageIntent.WOODCUTTING)) return MessageIntent.WOODCUTTING;
+            if (matchesAny(tokens, MessageIntent.BUILDING)) return MessageIntent.BUILDING;
+            if (matchesAny(tokens, MessageIntent.NETHER)) return MessageIntent.NETHER;
+            if (matchesAny(tokens, MessageIntent.END)) return MessageIntent.END;
 
             if (tokens.isEmpty()) return MessageIntent.UNKNOWN;
-
-            int recognizedCount = 0;
+            int known = 0;
             for (String t : tokens) {
-                if (knownVocabulary.contains(t) || t.length() <= 3) {
-                    recognizedCount++;
-                }
+                if (knownWords.contains(t) || t.length() <= 3) known++;
             }
-
-            if (recognizedCount == 0 && tokens.size() >= 2) {
-                return MessageIntent.UNKNOWN;
-            }
+            if (known == 0 && tokens.size() >= 2) return MessageIntent.UNKNOWN;
             return MessageIntent.GENERAL_CHAT;
         }
 
-        String detectTopic(String lower, Set<String> tokens) {
-            if (containsAny(tokens, clanWords)) return "clan";
-            if (containsAny(tokens, Set.of("крипер", "криперы"))) return "creeper";
-            if (containsAny(tokens, Set.of("приват", "территория", "грифер"))) return "privates";
-            if (containsAny(tokens, Set.of("опыт", "xp", "уровень"))) return "xp";
-            if (containsAny(tokens, Set.of("смерть", "вещи", "выпадают"))) return "death";
-            if (containsAny(tokens, netherWords)) return "nether";
-            if (containsAny(tokens, endWords)) return "end";
-            if (containsAny(tokens, miningWords)) return "mining";
-            if (containsAny(tokens, woodWords)) return "wood";
-            if (containsAny(tokens, buildWords)) return "building";
+        String detectTopic(Set<String> tokens) {
+            for (Map.Entry<String, Set<String>> e : topicKeywords.entrySet()) {
+                if (containsSet(tokens, e.getValue())) return e.getKey();
+            }
             return "general";
         }
 
-        String buildMechanicAnswer(String topic, String senderName) {
-            return switch (topic) {
-                case "clan" -> "{player}, у нас тут есть кланы вроде Мафии и Синдиката — можно кооперироваться или конкурировать";
-                case "creeper" -> "{player}, вроде криперы тут по стандартной логике, лучше ставить факелы и не подпускать близко";
-                case "privates" -> "{player}, смотри аккуратно по территории и стройтесь с умом, чтобы ресурсы не увели";
-                case "xp" -> "{player}, быстрее всего опыт идёт с шахты, кварца в аду и мобов";
-                case "death" -> "{player}, перед походом в опасные места лучше скидывать лишний лут в сундук";
-                case "nether" -> "{player}, в аду бери блок, еду и щит — против гастов и ифритов пригодится";
-                case "end" -> "{player}, в энд лучше идти с перлами, луком/мечом и запасом яблок";
-                case "mining" -> "{player}, копай ниже и освещай пещеры — там быстрее находятся руды";
-                case "wood" -> "{player}, руби ближайшие деревья и сажай саженцы обратно, чтобы лес оставался";
-                case "building" -> "{player}, для начала отлично заходят доски, булыжник, печки и сундуки";
-                default -> "{player}, смотря какая механика интересует — подскажу что знаю!";
+        String composeHumanReply(FakePlayerSession bot, MessageContext ctx) {
+            if (ctx.intent == MessageIntent.RAID_OR_PVP) {
+                List<String> pvpReplies = List.of(
+                        ctx.senderName + ", а ты точно готов к замесу? давай проверим",
+                        ctx.senderName + ", ну погнали, только без лишних слов потом",
+                        ctx.senderName + ", выходи если не страшно, посмотрим кто кого",
+                        ctx.senderName + ", я сейчас в тонусе, давай побьёмся"
+                );
+                return pvpReplies.get(ThreadLocalRandom.current().nextInt(pvpReplies.size()));
+            }
+
+            if (ctx.intent == MessageIntent.QUESTION) {
+                return switch (ctx.topic) {
+                    case "creeper" -> ctx.senderName + ", криперы как обычно, лучше факелов натыкать и не подпускать";
+                    case "privates" -> ctx.senderName + ", смотри аккуратно по ресам, чтобы не увели ничего";
+                    case "xp" -> ctx.senderName + ", опыт норм идёт с шахты и мобов";
+                    case "death" -> ctx.senderName + ", перед замесом лучше лишний лут скинуть куда-то";
+                    case "nether" -> ctx.senderName + ", в ад бери еду, блоки и аккуратнее с мобами";
+                    case "end" -> ctx.senderName + ", в энд без перлов и хила лучше не соваться";
+                    case "mining" -> ctx.senderName + ", копай пониже и смотри где жилы есть";
+                    case "wood" -> ctx.senderName + ", руби ближайшие деревья и сажай ростки обратно";
+                    case "building" -> ctx.senderName + ", сначала доски и верстак, а там уже видно будет";
+                    default -> ctx.senderName + ", хз, смотря что именно интересует";
+                };
+            }
+
+            String poolKey = switch (ctx.intent) {
+                case GREETING -> "greetings";
+                case ALLIANCE -> "alliance-offers";
+                case TRADE -> "trade-offers";
+                case RAID_OR_PVP -> "pvp-taunts";
+                case MINING -> "mining";
+                case WOODCUTTING -> "woodcutting";
+                case BUILDING -> "building";
+                case NETHER, END -> "nether-and-end";
+                case FAREWELL -> "farewells";
+                case QUESTION, GENERAL_CHAT, UNKNOWN -> "ask-owner-and-players";
             };
+
+            List<String> pool = phrasePools.get(poolKey);
+            String raw = (pool == null || pool.isEmpty())
+                    ? ctx.senderName + ", ну погнали глянем что тут"
+                    : pool.get(ThreadLocalRandom.current().nextInt(pool.size()));
+            return raw.replace("{player}", ctx.senderName).replace("{target_bot}", ctx.senderName);
         }
 
-        private boolean containsAny(Set<String> tokens, Set<String> dictionarySet) {
+        private boolean matchesAny(Set<String> tokens, MessageIntent intent) {
+            Set<String> keys = intentKeywords.get(intent);
+            return keys != null && containsSet(tokens, keys);
+        }
+
+        private boolean containsSet(Set<String> tokens, Set<String> keys) {
             for (String t : tokens) {
-                if (dictionarySet.contains(t)) return true;
+                if (keys.contains(t)) return true;
             }
             return false;
         }
     }
 
+    /**
+     * Мозок бота: спершу оцінює стан і питання виживання, потім вибирає точку і біжить до неї.
+     */
+    private final class HumanBrain {
+        void evaluateAndDecide(LivingEntity bot, FakePlayerSession s, long now) {
+            s.nextDecisionEpochMs = now + ThreadLocalRandom.current().nextInt(3_500, 6_500);
+
+            boolean emptyInventory = s.logs == 0 && s.ironIngots == 0 && s.diamonds == 0 && s.enderPearls == 0;
+            boolean lowHp = bot.getHealth() <= 7.0;
+            Location nearbyBase = findNearbyPlayerBaseBlock(bot.getLocation(), 12);
+
+            if (lowHp) {
+                s.currentGoal = BotGoal.BUILD_SHELTER;
+                s.waypointLoc = pickWalkPoint(bot.getLocation(), 10, 18);
+                s.lastThought = "Мало хп — лучше отступить и передохнуть";
+                return;
+            }
+
+            if (emptyInventory || s.logs < 4) {
+                Location logLoc = findNearestBlock(bot.getLocation(), resourceSearchRadius, b -> Tag.LOGS.isTagged(b));
+                s.currentGoal = BotGoal.CHOP_WOOD;
+                s.targetBlockLoc = logLoc;
+                s.waypointLoc = logLoc != null ? logLoc.clone() : pickWalkPoint(bot.getLocation(), 8, 16);
+                s.lastThought = "Ресов ноль — иду за деревом";
+                return;
+            }
+
+            if (s.ironIngots < 8 && miningEnabled) {
+                Location oreLoc = findNearestBlock(bot.getLocation(), resourceSearchRadius, priorityOres::contains);
+                s.currentGoal = BotGoal.MINE_ORES;
+                s.targetBlockLoc = oreLoc;
+                s.waypointLoc = oreLoc != null ? oreLoc.clone() : pickWalkPoint(bot.getLocation(), 8, 16);
+                s.lastThought = "Дерево есть, пора искать руду для крафта";
+                return;
+            }
+
+            if (nearbyBase != null && raidingEnabled && "raider".equals(s.archetype.name)) {
+                s.currentGoal = BotGoal.RAID_BASES;
+                s.waypointLoc = nearbyBase;
+                s.lastThought = "Заметил постройки рядом — проверю что там";
+                return;
+            }
+
+            if (s.ironIngots >= netherRequiredIron && netherEnabled && !s.visitedNether) {
+                s.currentGoal = BotGoal.GO_NETHER;
+                s.lastThought = "Железо собрал — можно думать об аде";
+                return;
+            }
+
+            if (s.enderPearls >= endRequiredPearls && endEnabled && !s.visitedEnd) {
+                s.currentGoal = BotGoal.GO_END;
+                s.lastThought = "Перлы есть — двигаю в сторону энда";
+                return;
+            }
+
+            if (buildingEnabled && s.structuresBuilt < maxStructuresPerBot && s.logs >= 10) {
+                s.currentGoal = BotGoal.BUILD_SHELTER;
+                s.waypointLoc = pickWalkPoint(bot.getLocation(), 6, 12);
+                s.lastThought = "Поставлю укрытие/ферму неподалёку";
+                return;
+            }
+
+            s.currentGoal = miningEnabled ? BotGoal.MINE_ORES : BotGoal.CHOP_WOOD;
+            s.waypointLoc = pickWalkPoint(bot.getLocation(), 8, 16);
+            s.lastThought = "Осмотрелся — иду дальше";
+        }
+
+        private Location pickWalkPoint(Location origin, int minDist, int maxDist) {
+            World w = origin.getWorld();
+            if (w == null) return origin.clone();
+            double angle = ThreadLocalRandom.current().nextDouble() * Math.PI * 2.0;
+            double dist = ThreadLocalRandom.current().nextInt(minDist, Math.max(minDist + 1, maxDist + 1));
+            int tx = origin.getBlockX() + (int) Math.round(Math.cos(angle) * dist);
+            int tz = origin.getBlockZ() + (int) Math.round(Math.sin(angle) * dist);
+            int ty = w.getHighestBlockYAt(tx, tz) + 1;
+            return new Location(w, tx + 0.5, ty, tz + 0.5);
+        }
+    }
+
     private enum MessageIntent {
-        GREETING,
-        CLAN,
-        ALLIANCE,
-        TRADE,
-        RAID_OR_PVP,
-        QUESTION,
-        MINING,
-        WOODCUTTING,
-        BUILDING,
-        NETHER,
-        END,
-        FAREWELL,
-        GENERAL_CHAT,
-        UNKNOWN
+        GREETING, ALLIANCE, TRADE, RAID_OR_PVP, QUESTION, MINING, WOODCUTTING, BUILDING, NETHER, END, FAREWELL, GENERAL_CHAT, UNKNOWN
     }
 
     private enum BotGoal {
-        MINE_ORES,
-        CHOP_WOOD,
-        BUILD_SHELTER,
-        RAID_BASES,
-        GO_NETHER,
-        GO_END,
-        TRADE_PLAYERS,
-        FORM_ALLIANCE,
-        PVP_HUNT
+        MINE_ORES, CHOP_WOOD, BUILD_SHELTER, RAID_BASES, GO_NETHER, GO_END, TRADE_PLAYERS, FORM_ALLIANCE, PVP_HUNT
     }
 
-    private record ClanDefinition(
-            String displayName,
-            String key,
-            NamedTextColor color,
-            boolean aggressiveBias
-    ) {
-    }
-
-    private record ArchetypeConfig(
-            String name,
-            int weight,
-            String description,
-            double aggressiveness,
-            double sociability,
-            List<String> preferredGoals
-    ) {
+    private record ArchetypeConfig(String name, int weight, String description, double aggressiveness, double sociability, List<String> preferredGoals) {
     }
 
     private record TradeOffer(Material give, int giveAmount, Material want, int wantAmount) {
     }
 
     private record MessageContext(
-            String senderName,
-            boolean fromBot,
-            String rawText,
-            String lowerText,
-            Set<String> tokens,
-            Set<String> mentionedNamesLower,
-            MessageIntent intent,
-            String topic
+            String senderName, String rawText, String lowerText, Set<String> tokens,
+            Set<String> mentionedNamesLower, MessageIntent intent, String topic
     ) {
     }
 
-    private record PendingChatReply(
-            UUID botEntityId,
-            String targetPlayerName,
-            String message,
-            long executeAtEpochMs
-    ) {
+    private record PendingChatReply(UUID botEntityId, String targetPlayerName, String message, long executeAtEpochMs) {
     }
 
     private static final class FakePlayerSession {
@@ -2607,11 +2317,12 @@ public final class ChaosFakePlayersPlugin extends JavaPlugin implements CommandE
         final long sessionEndEpochMs;
         final Set<String> allies = new LinkedHashSet<>();
 
-        ClanDefinition clan;
-        BotGoal currentGoal = BotGoal.MINE_ORES;
+        BotGoal currentGoal = BotGoal.CHOP_WOOD;
+        Location waypointLoc;
         Location targetBlockLoc;
         Location activeRaidTargetLoc;
         UUID combatTargetId;
+        String lastThought = "Думаю что делать";
 
         int logsChopped;
         int oresMined;
@@ -2620,10 +2331,12 @@ public final class ChaosFakePlayersPlugin extends JavaPlugin implements CommandE
         int killsCount;
         int lootedItemsCount;
 
-        int logs = 4;
-        int ironIngots = 2;
-        int diamonds = 0;
-        int enderPearls = 0;
+        int logs;
+        int ironIngots;
+        int diamonds;
+        int enderPearls;
+        int food;
+        int saplings;
 
         boolean visitedNether;
         boolean visitedEnd;
@@ -2632,8 +2345,7 @@ public final class ChaosFakePlayersPlugin extends JavaPlugin implements CommandE
         long lastAttackEpochMs;
         long lastRaidEpochMs;
         long nextAutoReactionEpochMs;
-        long thinkingUntilEpochMs;
-        String lastUnknownPrompt;
+        long nextDecisionEpochMs;
 
         FakePlayerSession(UUID sessionId, UUID entityId, String nickname, ArchetypeConfig archetype, long sessionEndEpochMs) {
             this.sessionId = sessionId;
@@ -2647,7 +2359,6 @@ public final class ChaosFakePlayersPlugin extends JavaPlugin implements CommandE
     private static final class SavedBotProfile {
         final String nickname;
         String archetype = "miner";
-        String clanName = "Вольные";
         int logsChopped;
         int oresMined;
         int structuresBuilt;
