@@ -1,178 +1,206 @@
 package gg.chaossmp.fakeplayers;
 
 import net.kyori.adventure.text.Component;
-import net.kyori.adventure.text.format.NamedTextColor;
+import net.kyori.adventure.text.serializer.plain.PlainTextComponentSerializer;
 import org.bukkit.Bukkit;
-import org.bukkit.entity.Entity;
 import org.bukkit.entity.Player;
+import org.bukkit.plugin.java.JavaPlugin;
 
-import java.util.ArrayList;
-import java.util.Collections;
-import java.util.List;
+import java.lang.reflect.Method;
+import java.util.Collection;
 import java.util.Locale;
-import java.util.Set;
-import java.util.UUID;
-import java.util.concurrent.ThreadLocalRandom;
+import java.util.Random;
 
-public final class ChatBehaviorController {
+public class ChatBehaviorController {
 
-    private record QueuedMessage(UUID botEntityId, String targetPlayer, String text, long executeAtEpochMs) {
-    }
-
-    private final ChaosFakePlayersPlugin plugin;
-    private final PluginConfig config;
+    private final JavaPlugin plugin;
     private final PhraseDictionary dictionary;
-    private final List<QueuedMessage> queue = Collections.synchronizedList(new ArrayList<>());
+    private final Random random = new Random();
 
-    public ChatBehaviorController(ChaosFakePlayersPlugin plugin, PluginConfig config) {
+    private long lastGlobalMessageTime = 0;
+
+    public ChatBehaviorController(JavaPlugin plugin, PhraseDictionary dictionary) {
         this.plugin = plugin;
-        this.config = config;
-        this.dictionary = new PhraseDictionary(config.getPhrasePools());
+        this.dictionary = dictionary;
     }
 
-    public void reloadDictionary() {
-        // Обновляем словарь при перезагрузке конфигурации
-    }
-
-    public void handlePlayerChat(Player sender, String rawMessage) {
-        if (!config.isEnabled() || !config.isChatEnabled()) return;
-        List<BotSession> bots = new ArrayList<>(plugin.getActiveBots().values());
-        if (bots.isEmpty()) return;
-
-        String lower = rawMessage.toLowerCase(Locale.ROOT).trim();
-        Set<String> tokens = dictionary.tokenize(lower);
-        PhraseDictionary.Intent intent = dictionary.detectIntent(lower, tokens);
-        String topic = dictionary.detectTopic(tokens);
-
-        List<BotSession> candidates = new ArrayList<>();
-        for (BotSession bot : bots) {
-            boolean mentioned = lower.contains(bot.getNickname().toLowerCase(Locale.ROOT));
-            double chance = mentioned ? 1.0 : config.getReactToPlayerChatChance();
-            if (mentioned || ThreadLocalRandom.current().nextDouble() <= chance) {
-                candidates.add(bot);
-            }
+    /**
+     * Обробляє повідомлення реального гравця.
+     */
+    public void handlePlayerMessage(
+            Player player,
+            String message,
+            Collection<BotSession> sessions
+    ) {
+        if (player == null || message == null || message.isBlank() || sessions == null) {
+            return;
         }
 
-        if (candidates.isEmpty()) return;
+        String normalized = message.toLowerCase(Locale.ROOT);
 
-        // Отвечает один выбранный бот, чтобы избежать хора ответов
-        BotSession chosen = candidates.get(ThreadLocalRandom.current().nextInt(candidates.size()));
-        applyGoalFromIntent(chosen, sender, intent);
+        for (BotSession session : sessions) {
+            if (session == null) {
+                continue;
+            }
 
-        long delayTicks = ThreadLocalRandom.current().nextInt(config.getReplyDelayMinTicks(), config.getReplyDelayMaxTicks() + 1);
-        String reply = dictionary.buildReply(sender.getName(), intent, topic);
-        enqueue(chosen, sender.getName(), reply, delayTicks);
+            String botName = getSessionName(session);
+
+            if (botName.isBlank()) {
+                continue;
+            }
+
+            boolean mentioned = normalized.contains(botName.toLowerCase(Locale.ROOT));
+
+            if (!mentioned && random.nextDouble() > 0.12) {
+                continue;
+            }
+
+            long delay = 20L + random.nextInt(80);
+
+            Bukkit.getScheduler().runTaskLater(plugin, () -> {
+                if (!plugin.isEnabled()) {
+                    return;
+                }
+
+                String response = getResponse(message);
+
+                if (response == null || response.isBlank()) {
+                    return;
+                }
+
+                Bukkit.broadcast(Component.text("<" + botName + "> " + response));
+            }, delay);
+
+            break;
+        }
     }
 
-    public void tickSpontaneousChat() {
-        if (!config.isEnabled() || !config.isChatEnabled()) return;
-        if (ThreadLocalRandom.current().nextDouble() > config.getSpontaneousChance()) return;
+    /**
+     * Випадкове повідомлення бота.
+     */
+    public void sendAmbientMessage(BotSession session) {
+        if (session == null) {
+            return;
+        }
 
-        List<BotSession> bots = new ArrayList<>(plugin.getActiveBots().values());
-        if (bots.isEmpty()) return;
+        long now = System.currentTimeMillis();
 
-        BotSession speaker = bots.get(ThreadLocalRandom.current().nextInt(bots.size()));
-        Player realPlayer = plugin.findRandomRealPlayer();
-        String playerName = realPlayer != null ? realPlayer.getName() : null;
+        if (now - lastGlobalMessageTime < 8000) {
+            return;
+        }
 
-        String pool = switch (speaker.getCurrentGoal()) {
-            case CHOP_WOOD -> "woodcutting";
-            case MINE_ORES -> "mining";
-            case BUILD_SHELTER -> "building";
-            case GO_NETHER, GO_END -> "dimensions";
-            case RAID_BASES -> "raiding";
-            case TRADE_PLAYERS -> "trade";
-            case FORM_ALLIANCE -> "alliance";
-            case PVP_HUNT -> "pvp";
+        if (random.nextDouble() > 0.25) {
+            return;
+        }
+
+        String name = getSessionName(session);
+        String phrase = getRandomPhrase();
+
+        if (name.isBlank() || phrase == null || phrase.isBlank()) {
+            return;
+        }
+
+        lastGlobalMessageTime = now;
+
+        Bukkit.broadcast(Component.text("<" + name + "> " + phrase));
+    }
+
+    /**
+     * Отримує відповідь із PhraseDictionary.
+     */
+    private String getResponse(String message) {
+        try {
+            Object intent = dictionary.getClass()
+                    .getMethod("analyze", String.class)
+                    .invoke(dictionary, message);
+
+            if (intent == null) {
+                return getRandomPhrase();
+            }
+
+            Object response = dictionary.getClass()
+                    .getMethod("getResponse", intent.getClass())
+                    .invoke(dictionary, intent);
+
+            if (response instanceof String text) {
+                return text;
+            }
+
+        } catch (Exception ignored) {
+        }
+
+        return getRandomPhrase();
+    }
+
+    /**
+     * Отримує випадкову фразу з PhraseDictionary.
+     */
+    private String getRandomPhrase() {
+        try {
+            Object phrase = dictionary.getClass()
+                    .getMethod("getRandomPhrase")
+                    .invoke(dictionary);
+
+            if (phrase == null) {
+                return null;
+            }
+
+            if (phrase instanceof String text) {
+                return text;
+            }
+
+            try {
+                Object text = phrase.getClass()
+                        .getMethod("text")
+                        .invoke(phrase);
+
+                if (text instanceof String result) {
+                    return result;
+                }
+            } catch (Exception ignored) {
+            }
+
+            try {
+                Object text = phrase.getClass()
+                        .getMethod("getText")
+                        .invoke(phrase);
+
+                if (text instanceof String result) {
+                    return result;
+                }
+            } catch (Exception ignored) {
+            }
+
+        } catch (Exception ignored) {
+        }
+
+        return null;
+    }
+
+    private String getSessionName(BotSession session) {
+        String[] methods = {
+                "getName",
+                "getNickname",
+                "getNick",
+                "name"
         };
 
-        String line = dictionary.pickPoolPhrase(pool, playerName);
-        enqueue(speaker, playerName, line, 20L);
-    }
+        for (String methodName : methods) {
+            try {
+                Method method = session.getClass().getMethod(methodName);
+                Object result = method.invoke(session);
 
-    public void tickQueue() {
-        if (queue.isEmpty()) return;
-        long now = System.currentTimeMillis();
-        List<QueuedMessage> ready = new ArrayList<>();
-
-        synchronized (queue) {
-            var it = queue.iterator();
-            while (it.hasNext()) {
-                QueuedMessage msg = it.next();
-                if (now >= msg.executeAtEpochMs()) {
-                    ready.add(msg);
-                    it.remove();
+                if (result instanceof String text) {
+                    return text;
                 }
+            } catch (Exception ignored) {
             }
         }
 
-        for (QueuedMessage msg : ready) {
-            BotSession session = plugin.getActiveBots().get(msg.botEntityId());
-            if (session == null) continue;
-            Entity body = Bukkit.getEntity(session.getEntityId());
-            if (body == null || !body.isValid() || body.isDead()) continue;
-
-            Component formatted = Component.text("• ", NamedTextColor.WHITE)
-                    .append(Component.text(session.getNickname(), NamedTextColor.WHITE))
-                    .append(Component.text(" » ", NamedTextColor.GOLD))
-                    .append(Component.text(msg.text(), NamedTextColor.GRAY));
-            Bukkit.broadcast(formatted);
-        }
+        return "";
     }
 
-    public void sendImmediatePoolMessage(BotSession bot, String poolKey, String playerName) {
-        if (!config.isEnabled() || !config.isChatEnabled() || bot == null) return;
-        String line = dictionary.pickPoolPhrase(poolKey, playerName);
-        Component formatted = Component.text("• ", NamedTextColor.WHITE)
-                .append(Component.text(bot.getNickname(), NamedTextColor.WHITE))
-                .append(Component.text(" » ", NamedTextColor.GOLD))
-                .append(Component.text(line, NamedTextColor.GRAY));
-        Bukkit.broadcast(formatted);
-    }
-
-    public void removeMessagesForPlayer(String playerName) {
-        queue.removeIf(msg -> playerName.equalsIgnoreCase(msg.targetPlayer()));
-    }
-
-    public void removeMessagesForBot(UUID botEntityId) {
-        queue.removeIf(msg -> botEntityId.equals(msg.botEntityId()));
-    }
-
-    private void enqueue(BotSession bot, String targetPlayer, String text, long delayTicks) {
-        if (text == null || text.isBlank()) return;
-        long executeAt = System.currentTimeMillis() + Math.max(250L, delayTicks * 50L);
-        queue.add(new QueuedMessage(bot.getEntityId(), targetPlayer, text, executeAt));
-    }
-
-    private void applyGoalFromIntent(BotSession bot, Player sender, PhraseDictionary.Intent intent) {
-        switch (intent) {
-            case ALLIANCE -> {
-                if (bot.getAllies().size() < 4) {
-                    bot.getAllies().add(sender.getName());
-                }
-                bot.setCurrentGoal(BotGoal.FORM_ALLIANCE);
-            }
-            case TRADE -> {
-                if (config.isTradingEnabled()) {
-                    bot.setCurrentGoal(BotGoal.TRADE_PLAYERS);
-                }
-            }
-            case PVP -> {
-                if (config.isPvpEnabled()) {
-                    bot.setCurrentGoal(BotGoal.PVP_HUNT);
-                    bot.setCombatTargetId(sender.getUniqueId());
-                }
-            }
-            case MINING -> bot.setCurrentGoal(BotGoal.MINE_ORES);
-            case WOODCUTTING -> bot.setCurrentGoal(BotGoal.CHOP_WOOD);
-            case BUILDING -> bot.setCurrentGoal(BotGoal.BUILD_SHELTER);
-            case DIMENSIONS -> {
-                if (config.isNetherEnabled()) {
-                    bot.setCurrentGoal(BotGoal.GO_NETHER);
-                }
-            }
-            default -> {
-            }
-        }
+    public void shutdown() {
+        // У цьому класі немає власних таймерів.
     }
 }
