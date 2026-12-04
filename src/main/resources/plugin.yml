@@ -1,23 +1,26 @@
 name: ChaosFakePlayers
-version: \${version}
+version: '${version}'
 main: gg.chaossmp.fakeplayers.ChaosFakePlayersPlugin
-api-version: "1.21"
-author: ChaosSMP
-description: Отдельная система симулированных игроков для Purpur 1.21.11
+api-version: '1.21'
 softdepend:
   - SkinsRestorer
 
+authors:
+  - Matviy
+description: Human-like fake players for ChaosSMP
+
 commands:
   fakeplayers:
-    description: Управление сессиями и поведением ChaosFakePlayers
-    usage: /<command> <spawn|remove|clear|list|brain|goal|tp|reload>
-    aliases: [fp]
-    permission: chaosfakeplayers.admin
+    description: Управление фейковыми игроками
+    usage: /fakeplayers <spawn|remove|clear|list|reload|brain|goal|tp>
+    aliases:
+      - fp
 
 permissions:
   chaosfakeplayers.admin:
-    description: Полный доступ к административным командам ChaosFakePlayers
+    description: Полный доступ к управлению ботами
     default: op
-  chaosfakeplayers.trade:
-    description: Разрешает обмен с симулированными игроками
+
+  chaosfakeplayers.use:
+    description: Доступ к функциям ботов
     default: true
