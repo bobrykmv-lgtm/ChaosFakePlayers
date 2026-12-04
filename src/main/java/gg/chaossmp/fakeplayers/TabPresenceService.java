@@ -48,7 +48,7 @@ public final class TabPresenceService {
                     ClientboundPlayerInfoUpdatePacket.createPlayerInitializing(List.of(npc));
             viewerHandle.connection.send(addPacket);
         } else {
-            UUID uuid = session.getTabProfileId();
+            UUID uuid = session.getEntityId();
             if (rawEntity instanceof CraftEntity craftEntity && craftEntity.getHandle() instanceof ServerPlayer npc) {
                 GameProfile profile = npc.getGameProfile();
                 uuid = profile.id();
