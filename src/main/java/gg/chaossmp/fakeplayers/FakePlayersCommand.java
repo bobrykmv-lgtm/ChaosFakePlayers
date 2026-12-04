@@ -1,274 +1,233 @@
 package gg.chaossmp.fakeplayers;
 
-import net.kyori.adventure.text.minimessage.MiniMessage;
 import org.bukkit.Bukkit;
-import org.bukkit.Location;
+import org.bukkit.ChatColor;
 import org.bukkit.command.Command;
 import org.bukkit.command.CommandExecutor;
 import org.bukkit.command.CommandSender;
 import org.bukkit.command.TabCompleter;
-import org.bukkit.entity.Entity;
 import org.bukkit.entity.Player;
-import org.jetbrains.annotations.NotNull;
+import org.bukkit.plugin.java.JavaPlugin;
 
+import java.lang.reflect.Method;
 import java.util.ArrayList;
-import java.util.Arrays;
-import java.util.Collections;
-import java.util.Comparator;
+import java.util.Collection;
 import java.util.List;
-import java.util.Locale;
-import java.util.concurrent.ThreadLocalRandom;
-import java.util.stream.Collectors;
 
-public final class FakePlayersCommand implements CommandExecutor, TabCompleter {
+public class FakePlayersCommand implements CommandExecutor, TabCompleter {
 
-    private final ChaosFakePlayersPlugin plugin;
-    private final PluginConfig config;
-    private final MiniMessage miniMessage = MiniMessage.miniMessage();
+    private final JavaPlugin plugin;
 
-    public FakePlayersCommand(ChaosFakePlayersPlugin plugin, PluginConfig config) {
+    public FakePlayersCommand(JavaPlugin plugin) {
         this.plugin = plugin;
-        this.config = config;
+    }
+
+    private void send(CommandSender sender, String message) {
+        sender.sendMessage(ChatColor.translateAlternateColorCodes('&',
+                "&8[&bChaosFakePlayers&8] &f" + message));
+    }
+
+    private boolean hasPermission(CommandSender sender) {
+        if (sender.hasPermission("chaosfakeplayers.admin")) {
+            return true;
+        }
+
+        send(sender, "&cУ вас немає дозволу на цю команду.");
+        return false;
     }
 
     @Override
     public boolean onCommand(
-            @NotNull CommandSender sender,
-            @NotNull Command command,
-            @NotNull String label,
-            @NotNull String[] args
+            CommandSender sender,
+            Command command,
+            String label,
+            String[] args
     ) {
-        if (!sender.hasPermission("chaosfakeplayers.admin")) {
-            sender.sendMessage(miniMessage.deserialize(config.getPrefix() + config.getNoPermissionMessage()));
+        if (!hasPermission(sender)) {
             return true;
         }
 
         if (args.length == 0) {
-            sender.sendMessage(miniMessage.deserialize(config.getPrefix()
-                    + "<gray>Команды: <white>/" + label + " <spawn|remove|clear|list|brain|goal|tp|reload>"));
+            send(sender, "&7Команди:");
+            send(sender, "&b/fp list &7- список ботів");
+            send(sender, "&b/fp spawn &7- створити бота");
+            send(sender, "&b/fp remove <нік> &7- видалити бота");
+            send(sender, "&b/fp clear &7- видалити всіх ботів");
+            send(sender, "&b/fp reload &7- перезавантажити конфігурацію");
             return true;
         }
 
-        String sub = args[0].toLowerCase(Locale.ROOT);
-        switch (sub) {
+        switch (args[0].toLowerCase()) {
+            case "list" -> listBots(sender);
+
             case "spawn" -> {
-                int count = 1;
-                String archetype = null;
-                if (args.length >= 2) {
-                    try {
-                        count = Math.max(1, Math.min(30, Integer.parseInt(args[1])));
-                    } catch (NumberFormatException ignored) {
-                        archetype = args[1];
-                    }
-                }
-                if (args.length >= 3) {
-                    archetype = args[2];
+                if (!(sender instanceof Player player)) {
+                    send(sender, "&cЦю команду потрібно виконувати від гравця.");
+                    return true;
                 }
 
-                int spawned = 0;
-                for (int i = 0; i < count; i++) {
-                    BotSession created = plugin.spawnBot(null, archetype);
-                    if (created != null) {
-                        spawned++;
-                        if (count == 1) {
-                            sender.sendMessage(miniMessage.deserialize(config.getPrefix()
-                                    + config.getSpawnedMessage()
-                                            .replace("{player}", created.getNickname())
-                                            .replace("{archetype}", created.getArchetype().getId())));
-                        }
-                    }
-                }
-                if (count > 1) {
-                    sender.sendMessage(miniMessage.deserialize(config.getPrefix()
-                            + "<green>Создано ботов: <white>" + spawned));
+                Object result = invoke(plugin, "spawnBot", player.getLocation());
+
+                if (result == null) {
+                    send(sender, "&cМетод spawnBot не знайдений або не повернув результат.");
+                } else {
+                    send(sender, "&aЗапит на створення бота виконано.");
                 }
             }
+
             case "remove" -> {
                 if (args.length < 2) {
-                    sender.sendMessage(miniMessage.deserialize(config.getPrefix() + "<red>Укажите ник бота."));
+                    send(sender, "&cВикористання: /fp remove <нік>");
                     return true;
                 }
-                BotSession target = plugin.getBotByName(args[1]);
-                if (target == null) {
-                    sender.sendMessage(miniMessage.deserialize(config.getPrefix() + "<red>Такого активного бота нет."));
-                    return true;
+
+                Object result = invoke(plugin, "removeBot", args[1]);
+
+                if (result == null) {
+                    send(sender, "&cНе вдалося викликати removeBot. Перевір головний клас.");
+                } else {
+                    send(sender, "&aЗапит на видалення бота виконано.");
                 }
-                plugin.despawnBot(target, config.isBroadcastJoinQuit(), false);
-                sender.sendMessage(miniMessage.deserialize(config.getPrefix()
-                        + config.getRemovedMessage().replace("{player}", target.getNickname())));
             }
+
             case "clear" -> {
-                int count = plugin.getActiveBots().size();
-                for (BotSession session : new ArrayList<>(plugin.getActiveBots().values())) {
-                    plugin.despawnBot(session, false, false);
-                }
-                sender.sendMessage(miniMessage.deserialize(config.getPrefix()
-                        + config.getClearedMessage().replace("{count}", String.valueOf(count))));
-            }
-            case "list" -> {
-                if (plugin.getActiveBots().isEmpty()) {
-                    sender.sendMessage(miniMessage.deserialize(config.getPrefix() + "<gray>Активных ботов нет."));
-                    return true;
-                }
-                String joined = plugin.getActiveBots().values().stream()
-                        .sorted(Comparator.comparing(s -> s.getNickname().toLowerCase(Locale.ROOT)))
-                        .map(s -> "<white>" + s.getNickname() + " <gray>(<yellow>" + s.getArchetype().getId() + "<gray>)")
-                        .collect(Collectors.joining("<gray>, "));
-                sender.sendMessage(miniMessage.deserialize(config.getPrefix()
-                        + "<green>Онлайн ботов (<white>" + plugin.getActiveBots().size() + "<green>): " + joined));
-            }
-            case "brain" -> {
-                if (args.length < 2) {
-                    sender.sendMessage(miniMessage.deserialize(config.getPrefix() + "<red>Укажите ник бота."));
-                    return true;
-                }
-                BotSession target = plugin.getBotByName(args[1]);
-                if (target == null) {
-                    sender.sendMessage(miniMessage.deserialize(config.getPrefix() + "<red>Такого бота нет в сети."));
-                    return true;
-                }
-                sender.sendMessage(miniMessage.deserialize(config.getPrefix()
-                        + "<aqua>" + target.getNickname()
-                        + " <gray>| Вопрос: <white>" + target.getLastQuestion()
-                        + " <gray>| Решение: <green>" + target.getLastDecision()
-                        + " <gray>| Цель: <yellow>" + target.getCurrentGoal().name()
-                        + " <gray>| Дерево: <white>" + target.getLogs()
-                        + " <gray>| Железо: <white>" + target.getIronIngots()));
-            }
-            case "goal" -> {
-                if (args.length < 3) {
-                    sender.sendMessage(miniMessage.deserialize(config.getPrefix()
-                            + "<red>Использование: <white>/" + label + " goal <ник|all> <цель>"));
-                    return true;
-                }
-                BotGoal goal;
-                try {
-                    goal = BotGoal.valueOf(args[2].toUpperCase(Locale.ROOT));
-                } catch (IllegalArgumentException ex) {
-                    sender.sendMessage(miniMessage.deserialize(config.getPrefix() + "<red>Неизвестная цель."));
-                    return true;
+                Object result = invoke(plugin, "removeAllBots");
+
+                if (result == null) {
+                    result = invoke(plugin, "clearBots");
                 }
 
-                if (args[1].equalsIgnoreCase("all")) {
-                    plugin.getActiveBots().values().forEach(bot -> {
-                        bot.setCurrentGoal(goal);
-                        bot.setLastDecision("Получил указание: " + goal.name());
-                    });
-                    sender.sendMessage(miniMessage.deserialize(config.getPrefix()
-                            + "<green>Всем ботам задана цель <yellow>" + goal.name()));
+                if (result == null) {
+                    send(sender, "&cМетод очищення ботів не знайдений.");
                 } else {
-                    BotSession bot = plugin.getBotByName(args[1]);
-                    if (bot == null) {
-                        sender.sendMessage(miniMessage.deserialize(config.getPrefix() + "<red>Бот не найден."));
-                        return true;
-                    }
-                    bot.setCurrentGoal(goal);
-                    bot.setLastDecision("Получил указание: " + goal.name());
-                    sender.sendMessage(miniMessage.deserialize(config.getPrefix()
-                            + "<green>Цель <white>" + bot.getNickname() + " <green>изменена на <yellow>" + goal.name()));
+                    send(sender, "&aЗапит на очищення виконано.");
                 }
             }
-            case "tp" -> {
-                if (args.length < 2) {
-                    sender.sendMessage(miniMessage.deserialize(config.getPrefix()
-                            + "<red>Использование: <white>/" + label + " tp <all|ник_бота> [цель_игрок_или_бот]"));
-                    return true;
-                }
-                String who = args[1];
-                String destName = args.length >= 3 ? args[2] : null;
-                Location dest = plugin.resolveTeleportLocation(sender, destName);
-                if (dest == null) {
-                    sender.sendMessage(miniMessage.deserialize(config.getPrefix() + "<red>Не удалось определить точку назначения."));
-                    return true;
-                }
 
-                if (who.equalsIgnoreCase("all")) {
-                    int moved = 0;
-                    for (BotSession bot : plugin.getActiveBots().values()) {
-                        Entity body = Bukkit.getEntity(bot.getEntityId());
-                        if (body != null && body.isValid()) {
-                            bot.setWaypointLoc(dest.clone());
-                            body.teleport(dest.clone().add(
-                                    ThreadLocalRandom.current().nextDouble(-1.5, 1.5),
-                                    0.1,
-                                    ThreadLocalRandom.current().nextDouble(-1.5, 1.5)
-                            ));
-                            moved++;
-                        }
-                    }
-                    sender.sendMessage(miniMessage.deserialize(config.getPrefix()
-                            + "<green>Телепортировано ботов: <white>" + moved));
-                } else {
-                    BotSession bot = plugin.getBotByName(who);
-                    if (bot == null) {
-                        sender.sendMessage(miniMessage.deserialize(config.getPrefix() + "<red>Такого бота нет в сети."));
-                        return true;
-                    }
-                    Entity body = Bukkit.getEntity(bot.getEntityId());
-                    if (body != null && body.isValid()) {
-                        bot.setWaypointLoc(dest.clone());
-                        body.teleport(dest);
-                        sender.sendMessage(miniMessage.deserialize(config.getPrefix()
-                                + "<green>Телепортирован <white>" + bot.getNickname()));
-                    }
-                }
-            }
             case "reload" -> {
-                plugin.reloadPluginState();
-                sender.sendMessage(miniMessage.deserialize(config.getPrefix() + config.getReloadedMessage()));
+                Object result = invoke(plugin, "reloadPluginConfig");
+
+                if (result == null) {
+                    plugin.reloadConfig();
+                    send(sender, "&eКонфігурацію Bukkit перезавантажено.");
+                } else {
+                    send(sender, "&aКонфігурацію перезавантажено.");
+                }
             }
-            default -> sender.sendMessage(miniMessage.deserialize(config.getPrefix()
-                    + "<gray>Команды: <white>/" + label + " <spawn|remove|clear|list|brain|goal|tp|reload>"));
+
+            default -> send(sender, "&cНевідома команда. Використай /fp.");
         }
+
         return true;
+    }
+
+    private void listBots(CommandSender sender) {
+        Object result = invoke(plugin, "getSessions");
+
+        if (!(result instanceof Collection<?> sessions)) {
+            send(sender, "&cНе вдалося отримати список ботів.");
+            return;
+        }
+
+        send(sender, "&7Кількість ботів: &b" + sessions.size());
+
+        for (Object session : sessions) {
+            String name = getName(session);
+            send(sender, "&8- &f" + (name.isBlank() ? "Unknown" : name));
+        }
+    }
+
+    private String getName(Object session) {
+        String[] methods = {
+                "getName",
+                "getNickname",
+                "getNick"
+        };
+
+        for (String methodName : methods) {
+            try {
+                Object result = session.getClass()
+                        .getMethod(methodName)
+                        .invoke(session);
+
+                if (result instanceof String text) {
+                    return text;
+                }
+            } catch (Exception ignored) {
+            }
+        }
+
+        return "";
+    }
+
+    private Object invoke(Object target, String methodName, Object... args) {
+        if (target == null) {
+            return null;
+        }
+
+        for (Method method : target.getClass().getMethods()) {
+            if (!method.getName().equals(methodName)) {
+                continue;
+            }
+
+            if (method.getParameterCount() != args.length) {
+                continue;
+            }
+
+            try {
+                return method.invoke(target, args);
+            } catch (Exception ignored) {
+            }
+        }
+
+        return null;
     }
 
     @Override
     public List<String> onTabComplete(
-            @NotNull CommandSender sender,
-            @NotNull Command command,
-            @NotNull String alias,
-            @NotNull String[] args
+            CommandSender sender,
+            Command command,
+            String alias,
+            String[] args
     ) {
-        if (!sender.hasPermission("chaosfakeplayers.admin")) {
-            return Collections.emptyList();
-        }
         if (args.length == 1) {
-            return List.of("spawn", "remove", "clear", "list", "brain", "goal", "tp", "reload").stream()
-                    .filter(s -> s.startsWith(args[0].toLowerCase(Locale.ROOT)))
+            List<String> options = List.of(
+                    "list",
+                    "spawn",
+                    "remove",
+                    "clear",
+                    "reload"
+            );
+
+            String input = args[0].toLowerCase();
+
+            return options.stream()
+                    .filter(option -> option.startsWith(input))
                     .toList();
         }
-        if (args.length == 2 && (args[0].equalsIgnoreCase("remove")
-                || args[0].equalsIgnoreCase("brain")
-                || args[0].equalsIgnoreCase("goal")
-                || args[0].equalsIgnoreCase("tp"))) {
-            List<String> suggestions = new ArrayList<>();
-            if (args[0].equalsIgnoreCase("goal") || args[0].equalsIgnoreCase("tp")) {
-                suggestions.add("all");
+
+        if (args.length == 2 && args[0].equalsIgnoreCase("remove")) {
+            Object result = invoke(plugin, "getSessions");
+
+            List<String> names = new ArrayList<>();
+
+            if (result instanceof Collection<?> sessions) {
+                for (Object session : sessions) {
+                    String name = getName(session);
+
+                    if (!name.isBlank()) {
+                        names.add(name);
+                    }
+                }
             }
-            plugin.getActiveBots().values().forEach(b -> suggestions.add(b.getNickname()));
-            return suggestions.stream()
-                    .distinct()
-                    .filter(s -> s.toLowerCase(Locale.ROOT).startsWith(args[1].toLowerCase(Locale.ROOT)))
+
+            String input = args[1].toLowerCase();
+
+            return names.stream()
+                    .filter(name -> name.toLowerCase().startsWith(input))
                     .toList();
         }
-        if (args.length == 3 && args[0].equalsIgnoreCase("goal")) {
-            return Arrays.stream(BotGoal.values())
-                    .map(Enum::name)
-                    .filter(s -> s.toLowerCase(Locale.ROOT).startsWith(args[2].toLowerCase(Locale.ROOT)))
-                    .toList();
-        }
-        if (args.length == 3 && args[0].equalsIgnoreCase("tp")) {
-            List<String> targets = new ArrayList<>();
-            plugin.getActiveBots().values().forEach(b -> targets.add(b.getNickname()));
-            for (Player player : Bukkit.getOnlinePlayers()) {
-                targets.add(player.getName());
-            }
-            return targets.stream()
-                    .distinct()
-                    .filter(s -> s.toLowerCase(Locale.ROOT).startsWith(args[2].toLowerCase(Locale.ROOT)))
-                    .toList();
-        }
-        return Collections.emptyList();
+
+        return List.of();
     }
 }
