@@ -1,38 +1,37 @@
 plugins {
-    java
+    id 'java'
+    id 'io.papermc.paperweight.userdev' version '2.0.0-beta.24'
 }
 
-group = "gg.chaossmp"
-version = "1.0.0"
+group = 'gg.chaossmp'
+version = '1.0.0'
 
-repositories {
-    mavenCentral()
-    maven("https://repo.purpurmc.org/snapshots")
-    maven("https://repo.papermc.io/repository/maven-public/")
-}
-
-dependencies {
-    compileOnly("org.purpurmc.purpur:purpur-api:1.21.11-R0.1-SNAPSHOT")
+base {
+    archivesName = 'ChaosFakePlayers'
 }
 
 java {
     toolchain {
-        languageVersion.set(JavaLanguageVersion.of(21))
+        languageVersion = JavaLanguageVersion.of(21)
     }
 }
 
-tasks.withType<JavaCompile>().configureEach {
-    options.encoding = "UTF-8"
-    options.release.set(21)
+dependencies {
+    paperweight.devBundle(
+            'cn.dreeam.leaf',
+            '1.21.11-R0.1-SNAPSHOT'
+    )
 }
 
-tasks.processResources {
-    filteringCharset = "UTF-8"
-    filesMatching("plugin.yml") {
-        expand("version" to project.version)
+tasks.withType(JavaCompile).configureEach {
+    options.encoding = 'UTF-8'
+    options.release = 21
+}
+
+processResources {
+    filteringCharset = 'UTF-8'
+
+    filesMatching('plugin.yml') {
+        expand(version: project.version)
     }
-}
-
-tasks.jar {
-    archiveBaseName.set("ChaosFakePlayers")
 }
