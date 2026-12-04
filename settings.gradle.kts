@@ -3,20 +3,21 @@ pluginManagement {
         gradlePluginPortal()
 
         maven {
-            url = 'https://repo.papermc.io/repository/maven-public/'
+            url = uri("https://repo.papermc.io/repository/maven-public/")
         }
     }
 }
 
 dependencyResolutionManagement {
     repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+
     repositories {
         mavenCentral()
 
         maven {
-            url = 'https://maven.leafmc.one/snapshots/'
+            url = uri("https://maven.leafmc.one/snapshots/")
         }
     }
 }
 
-rootProject.name = 'ChaosFakePlayers'
+rootProject.name = "ChaosFakePlayers"
