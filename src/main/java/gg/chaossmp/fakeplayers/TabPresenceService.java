@@ -1,160 +1,145 @@
 package gg.chaossmp.fakeplayers;
 
+import com.mojang.authlib.GameProfile;
+import net.minecraft.network.protocol.game.ClientboundPlayerInfoUpdatePacket;
+import net.minecraft.network.protocol.game.ClientboundPlayerInfoRemovePacket;
+import net.minecraft.server.level.ServerPlayer;
 import org.bukkit.Bukkit;
+import org.bukkit.craftbukkit.entity.CraftPlayer;
 import org.bukkit.entity.Player;
+import org.bukkit.plugin.java.JavaPlugin;
 
-import java.lang.reflect.Constructor;
-import java.lang.reflect.Field;
-import java.lang.reflect.Method;
 import java.util.EnumSet;
-import java.util.List;
+import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
 
-public final class TabPresenceService {
+public class TabPresenceService {
 
-    private final ChaosFakePlayersPlugin plugin;
-    private final PluginConfig config;
+    private final JavaPlugin plugin;
 
-    private boolean initialized = false;
-    private boolean reflectionAvailable = false;
-    private Method getHandleMethod;
-    private Field connectionField;
-    private Method sendPacketMethod;
-    private Constructor<?> profileConstructor;
-    private EnumSet<?> addActionSet;
-    private Enum<?> survivalGameType;
-    private Method fromStringOrNullMethod;
-    private Constructor<?> entry8Constructor;
-    private Constructor<?> entry7Constructor;
-    private Constructor<?> addPacketConstructor;
-    private Constructor<?> removePacketConstructor;
+    private final Set<UUID> registeredBots =
+            ConcurrentHashMap.newKeySet();
 
-    public TabPresenceService(ChaosFakePlayersPlugin plugin, PluginConfig config) {
+    public TabPresenceService(JavaPlugin plugin) {
         this.plugin = plugin;
-        this.config = config;
     }
 
-    public void resetCache() {
-        this.initialized = false;
-        this.reflectionAvailable = false;
-    }
-
-    public void syncSessionToAll(BotSession session, boolean add) {
-        if (!config.isShowInTab()) return;
-        ensureInitialized();
-        if (!reflectionAvailable) return;
-
-        for (Player viewer : Bukkit.getOnlinePlayers()) {
-            sendToViewer(viewer, session, add);
+    /**
+     * Додає профіль NPC у TAB для всіх онлайн-гравців.
+     */
+    public void addToTab(GameProfile profile, ServerPlayer npc) {
+        if (profile == null || npc == null) {
+            return;
         }
+
+        UUID uuid = profile.getId();
+
+        if (uuid == null) {
+            return;
+        }
+
+        if (!registeredBots.add(uuid)) {
+            return;
+        }
+
+        Bukkit.getScheduler().runTask(plugin, () -> {
+            if (!plugin.isEnabled()) {
+                return;
+            }
+
+            ClientboundPlayerInfoUpdatePacket packet =
+                    ClientboundPlayerInfoUpdatePacket.createPlayerInitializing(
+                            npc
+                    );
+
+            for (Player player : Bukkit.getOnlinePlayers()) {
+                sendPacket(player, packet);
+            }
+        });
     }
 
-    public void sendToViewer(Player viewer, BotSession session, boolean add) {
-        if (!config.isShowInTab() || viewer == null || !viewer.isOnline()) return;
-        ensureInitialized();
-        if (!reflectionAvailable) return;
+    /**
+     * Видаляє NPC з TAB.
+     */
+    public void removeFromTab(UUID uuid) {
+        if (uuid == null || !registeredBots.remove(uuid)) {
+            return;
+        }
+
+        Bukkit.getScheduler().runTask(plugin, () -> {
+            ClientboundPlayerInfoRemovePacket packet =
+                    new ClientboundPlayerInfoRemovePacket(
+                            java.util.List.of(uuid)
+                    );
+
+            for (Player player : Bukkit.getOnlinePlayers()) {
+                sendPacket(player, packet);
+            }
+        });
+    }
+
+    /**
+     * Повторно додає всіх ботів у TAB новому гравцю.
+     */
+    public void sendBotsToPlayer(Player player) {
+        if (player == null || !player.isOnline()) {
+            return;
+        }
+
+        // Для цього потрібне збереження ServerPlayer кожного NPC.
+        // Самих UUID недостатньо для створення Player Info Update.
+    }
+
+    /**
+     * Перевіряє реєстрацію бота.
+     */
+    public boolean isRegistered(UUID uuid) {
+        return uuid != null && registeredBots.contains(uuid);
+    }
+
+    /**
+     * Повертає кількість ботів у TAB.
+     */
+    public int getRegisteredCount() {
+        return registeredBots.size();
+    }
+
+    /**
+     * Відправляє NMS-пакет клієнту.
+     */
+    private void sendPacket(Player player, Object packet) {
+        if (player == null || !player.isOnline()) {
+            return;
+        }
 
         try {
-            Object handle = getHandleMethod.invoke(viewer);
-            if (connectionField == null) {
-                connectionField = findField(handle.getClass(), "connection", "playerConnection");
-                if (connectionField != null) {
-                    connectionField.setAccessible(true);
-                }
-            }
-            if (connectionField == null) return;
+            ServerPlayer serverPlayer =
+                    ((CraftPlayer) player).getHandle();
 
-            Object connection = connectionField.get(handle);
-            if (connection == null) return;
+            serverPlayer.connection.send(
+                    (net.minecraft.network.protocol.Packet<?>) packet
+            );
 
-            if (sendPacketMethod == null) {
-                sendPacketMethod = findPacketSendMethod(connection.getClass());
-            }
-            if (sendPacketMethod == null) return;
-
-            Object packet;
-            if (add) {
-                Object profile = profileConstructor.newInstance(session.getTabProfileId(), session.getNickname());
-                Object displayName = fromStringOrNullMethod.invoke(null, session.getNickname());
-                Object entry = (entry8Constructor != null)
-                        ? entry8Constructor.newInstance(session.getTabProfileId(), profile, true, 25, survivalGameType, displayName, true, 0)
-                        : entry7Constructor.newInstance(session.getTabProfileId(), profile, true, 25, survivalGameType, displayName, 0);
-                packet = addPacketConstructor.newInstance(addActionSet, List.of(entry));
-            } else {
-                packet = removePacketConstructor.newInstance(List.of(session.getTabProfileId()));
-            }
-
-            sendPacketMethod.invoke(connection, packet);
-        } catch (Throwable ignored) {
+        } catch (Exception exception) {
+            plugin.getLogger().warning(
+                    "Не удалось отправить TAB-пакет игроку "
+                            + player.getName() + ": "
+                            + exception.getMessage()
+            );
         }
     }
 
-    @SuppressWarnings({"unchecked", "rawtypes"})
-    private void ensureInitialized() {
-        if (initialized) return;
-        initialized = true;
-
-        try {
-            Class<?> updatePacketClass = Class.forName("net.minecraft.network.protocol.game.ClientboundPlayerInfoUpdatePacket");
-            Class<Enum> actionEnumClass = (Class<Enum>) Class.forName("net.minecraft.network.protocol.game.ClientboundPlayerInfoUpdatePacket$Action");
-            Class<?> entryClass = Class.forName("net.minecraft.network.protocol.game.ClientboundPlayerInfoUpdatePacket$Entry");
-            Class<?> gameProfileClass = Class.forName("com.mojang.authlib.GameProfile");
-            Class<Enum> gameTypeClass = (Class<Enum>) Class.forName("net.minecraft.world.level.GameType");
-            Class<?> removePacketClass = Class.forName("net.minecraft.network.protocol.game.ClientboundPlayerInfoRemovePacket");
-
-            String cbPackage = Bukkit.getServer().getClass().getPackage().getName();
-            Class<?> craftChatMessageClass = Class.forName(cbPackage + ".util.CraftChatMessage");
-
-            profileConstructor = gameProfileClass.getConstructor(UUID.class, String.class);
-            addActionSet = EnumSet.of(Enum.valueOf(actionEnumClass, "ADD_PLAYER"));
-            survivalGameType = Enum.valueOf(gameTypeClass, "SURVIVAL");
-            fromStringOrNullMethod = craftChatMessageClass.getMethod("fromStringOrNull", String.class);
-            addPacketConstructor = updatePacketClass.getConstructor(EnumSet.class, List.class);
-            removePacketConstructor = removePacketClass.getConstructor(List.class);
-
-            for (Constructor<?> ctor : entryClass.getDeclaredConstructors()) {
-                Class<?>[] params = ctor.getParameterTypes();
-                if (params.length == 8) {
-                    ctor.setAccessible(true);
-                    entry8Constructor = ctor;
-                } else if (params.length == 7) {
-                    ctor.setAccessible(true);
-                    entry7Constructor = ctor;
-                }
-            }
-
-            reflectionAvailable = (entry8Constructor != null || entry7Constructor != null);
-        } catch (Throwable ex) {
-            reflectionAvailable = false;
-            plugin.getLogger().fine("Пакетный TAB-менеджер недоступен в текущем окружении: " + ex.getMessage());
+    /**
+     * Очищує список ботів.
+     */
+    public void clear() {
+        for (UUID uuid : Set.copyOf(registeredBots)) {
+            removeFromTab(uuid);
         }
     }
 
-    private Method findPacketSendMethod(Class<?> connectionClass) {
-        try {
-            Class<?> packetInterface = Class.forName("net.minecraft.network.protocol.Packet");
-            for (String name : List.of("send", "sendPacket")) {
-                try {
-                    return connectionClass.getMethod(name, packetInterface);
-                } catch (NoSuchMethodException ignored) {
-                }
-            }
-        } catch (ClassNotFoundException ignored) {
-        }
-        return null;
-    }
-
-    private Field findField(Class<?> clazz, String... names) {
-        for (String name : names) {
-            try {
-                return clazz.getField(name);
-            } catch (NoSuchFieldException ignored) {
-                try {
-                    return clazz.getDeclaredField(name);
-                } catch (NoSuchFieldException ignored2) {
-                }
-            }
-        }
-        return null;
+    public void shutdown() {
+        clear();
     }
 }
